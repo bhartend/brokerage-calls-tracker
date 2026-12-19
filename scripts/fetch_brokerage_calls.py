@@ -375,6 +375,54 @@ def parse_headline(title: str, tier: str, by_name: dict, by_sym: dict):
     return results
 
 
+def inherit_row_formatting(sh, ws, last_row: int, last_col_idx: int):
+    """Copies cell formatting & dropdown validation from Row 2 to all rows (never touches column widths/row heights)."""
+    if last_row <= 2:
+        return
+    sh.batch_update({
+        "requests": [
+            {
+                "copyPaste": {
+                    "source": {
+                        "sheetId": ws.id,
+                        "startRowIndex": 1,
+                        "endRowIndex": 2,
+                        "startColumnIndex": 0,
+                        "endColumnIndex": last_col_idx,
+                    },
+                    "destination": {
+                        "sheetId": ws.id,
+                        "startRowIndex": 2,
+                        "endRowIndex": last_row,
+                        "startColumnIndex": 0,
+                        "endColumnIndex": last_col_idx,
+                    },
+                    "pasteType": "PASTE_FORMAT",
+                }
+            },
+            {
+                "copyPaste": {
+                    "source": {
+                        "sheetId": ws.id,
+                        "startRowIndex": 1,
+                        "endRowIndex": 2,
+                        "startColumnIndex": 0,
+                        "endColumnIndex": last_col_idx,
+                    },
+                    "destination": {
+                        "sheetId": ws.id,
+                        "startRowIndex": 2,
+                        "endRowIndex": last_row,
+                        "startColumnIndex": 0,
+                        "endColumnIndex": last_col_idx,
+                    },
+                    "pasteType": "PASTE_DATA_VALIDATION",
+                }
+            },
+        ]
+    })
+
+
 def main():
     creds_info = json.loads(os.environ["GCP_SERVICE_ACCOUNT_JSON"])
     scopes = ["https://www.googleapis.com/auth/spreadsheets"]
@@ -477,22 +525,28 @@ def main():
                 r.append("")
             r[8] = f'=IF(C{idx}="", "", IFERROR(GOOGLEFINANCE("NSE:"&C{idx}, "price"), ""))'
             r[9] = f'=IF(AND(ISNUMBER(H{idx}), ISNUMBER(I{idx}), I{idx}>0), (H{idx}-I{idx})/I{idx}, "")'
-        ws_calls.update(f"A2:O{len(body) + 1}", body, value_input_option="USER_ENTERED")
-        print(f"Appended {len(new_calls)} new calls and sorted Calls_Log.")
+        last_calls_row = len(body) + 1
+        ws_calls.update(f"A2:O{last_calls_row}", body, value_input_option="USER_ENTERED")
+        inherit_row_formatting(sh, ws_calls, last_calls_row, 15)
+        print(f"Appended {len(new_calls)} new calls, sorted Calls_Log, and preserved formatting.")
 
     if new_noise:
         ws_noise.append_rows(new_noise, value_input_option="USER_ENTERED")
         noise_rows = ws_noise.get_all_values()
         noise_body = sorted(noise_rows[1:], key=lambda x: x[0], reverse=True)
-        ws_noise.update(f"A2:F{len(noise_body) + 1}", noise_body, value_input_option="USER_ENTERED")
-        print(f"Appended {len(new_noise)} media mentions and sorted Noise_Meter.")
+        last_noise_row = len(noise_body) + 1
+        ws_noise.update(f"A2:F{last_noise_row}", noise_body, value_input_option="USER_ENTERED")
+        inherit_row_formatting(sh, ws_noise, last_noise_row, 6)
+        print(f"Appended {len(new_noise)} media mentions, sorted Noise_Meter, and preserved formatting.")
 
     if new_reviews:
         ws_review.append_rows(new_reviews, value_input_option="USER_ENTERED")
         rev_rows = ws_review.get_all_values()
         rev_body = sorted(rev_rows[1:], key=lambda x: x[0], reverse=True)
-        ws_review.update(f"A2:E{len(rev_body) + 1}", rev_body, value_input_option="USER_ENTERED")
-        print(f"Queued {len(new_reviews)} review items and sorted Review_Queue.")
+        last_rev_row = len(rev_body) + 1
+        ws_review.update(f"A2:E{last_rev_row}", rev_body, value_input_option="USER_ENTERED")
+        inherit_row_formatting(sh, ws_review, last_rev_row, 5)
+        print(f"Queued {len(new_reviews)} review items, sorted Review_Queue, and preserved formatting.")
 
     os.makedirs("data", exist_ok=True)
     with open("data/latest_calls_snapshot.json", "w", encoding="utf-8") as f:
