@@ -1,4 +1,6 @@
+import csv
 import html
+import io
 import json
 import os
 import re
@@ -12,6 +14,7 @@ import requests
 from google.oauth2.service_account import Credentials
 
 IST = timezone(timedelta(hours=5, minutes=30))
+NIFTY500_CSV_URL = "https://archives.nseindia.com/content/indices/ind_nifty500list.csv"
 
 FEEDS = [
     ("ET Markets Recos", "T2", "https://economictimes.indiatimes.com/markets/stocks/recos/rssfeeds/3053611.cms"),
@@ -189,6 +192,117 @@ def norm_name(s: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", s)).strip()
 
 
+def inherit_row_formatting(sh, ws, last_row: int, last_col_idx: int):
+    """Copies cell formatting & dropdown validation from Row 2 to all rows (never touches column widths/row heights)."""
+    if last_row <= 2:
+        return
+    sh.batch_update({
+        "requests": [
+            {
+                "copyPaste": {
+                    "source": {
+                        "sheetId": ws.id,
+                        "startRowIndex": 1,
+                        "endRowIndex": 2,
+                        "startColumnIndex": 0,
+                        "endColumnIndex": last_col_idx,
+                    },
+                    "destination": {
+                        "sheetId": ws.id,
+                        "startRowIndex": 2,
+                        "endRowIndex": last_row,
+                        "startColumnIndex": 0,
+                        "endColumnIndex": last_col_idx,
+                    },
+                    "pasteType": "PASTE_FORMAT",
+                }
+            },
+            {
+                "copyPaste": {
+                    "source": {
+                        "sheetId": ws.id,
+                        "startRowIndex": 1,
+                        "endRowIndex": 2,
+                        "startColumnIndex": 0,
+                        "endColumnIndex": last_col_idx,
+                    },
+                    "destination": {
+                        "sheetId": ws.id,
+                        "startRowIndex": 2,
+                        "endRowIndex": last_row,
+                        "startColumnIndex": 0,
+                        "endColumnIndex": last_col_idx,
+                    },
+                    "pasteType": "PASTE_DATA_VALIDATION",
+                }
+            },
+        ]
+    })
+
+
+def sync_nifty500_universe(sh, ws_universe, review_headlines: set, new_reviews: list):
+    """
+    Fetches official NSE Nifty 500 CSV, diffs against Universe_Map by ISIN Code
+    (catching additions, removals, and renames), updates Universe_Map if changed,
+    and queues a concise rebalance alert in Review_Queue.
+    """
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "text/csv,*/*;q=0.8",
+    }
+    try:
+        resp = requests.get(NIFTY500_CSV_URL, headers=headers, timeout=20)
+        resp.raise_for_status()
+        parsed_rows = [r for r in csv.reader(io.StringIO(resp.text)) if len(r) >= 5]
+        if len(parsed_rows) < 400:
+            print(f"Universe sync skipped: unexpected row count ({len(parsed_rows)}).")
+            return
+
+        new_header = [c.strip() for c in parsed_rows[0][:5]]
+        new_body = [[c.strip() for c in r[:5]] for r in parsed_rows[1:] if r[2].strip() and r[4].strip()]
+
+        existing_all = ws_universe.get_all_values()
+        existing_body = [r[:5] for r in existing_all[1:] if len(r) >= 5 and r[4].strip()]
+
+        old_by_isin = {r[4].strip().upper(): (r[0].strip(), r[2].strip().upper()) for r in existing_body}
+        new_by_isin = {r[4].strip().upper(): (r[0].strip(), r[2].strip().upper()) for r in new_body}
+
+        added = [new_by_isin[i][1] for i in sorted(set(new_by_isin) - set(old_by_isin))]
+        removed = [old_by_isin[i][1] for i in sorted(set(old_by_isin) - set(new_by_isin))]
+        renamed = []
+        for isin in sorted(set(old_by_isin) & set(new_by_isin)):
+            old_name, old_sym = old_by_isin[isin]
+            new_name, new_sym = new_by_isin[isin]
+            if old_sym != new_sym or old_name != new_name:
+                renamed.append(f"{old_sym}->{new_sym}" if old_sym != new_sym else f"{new_sym} (name: {old_name} -> {new_name})")
+
+        if not existing_body or added or removed or renamed:
+            last_row = len(new_body) + 1
+            ws_universe.update(f"A1:E{last_row}", [new_header] + new_body, value_input_option="USER_ENTERED")
+            if len(existing_all) > last_row:
+                ws_universe.batch_clear([f"A{last_row + 1}:E{len(existing_all)}"])
+            inherit_row_formatting(sh, ws_universe, last_row, 5)
+            print(f"Universe_Map updated ({len(new_body)} stocks): +{len(added)} / -{len(removed)} / ~{len(renamed)}.")
+
+            today_str = datetime.now(IST).strftime("%Y-%m-%d")
+            parts = []
+            if added:
+                parts.append(f"Added: {', '.join(added[:15])}{'...' if len(added) > 15 else ''}")
+            if removed:
+                parts.append(f"Removed: {', '.join(removed[:15])}{'...' if len(removed) > 15 else ''}")
+            if renamed:
+                parts.append(f"Renamed: {', '.join(renamed[:15])}{'...' if len(renamed) > 15 else ''}")
+            if parts:
+                msg = f"Nifty 500 Rebalance ({today_str}) — " + " | ".join(parts)
+                if msg.lower() not in review_headlines:
+                    review_headlines.add(msg.lower())
+                    new_reviews.append([today_str, msg, NIFTY500_CSV_URL, "Index rebalance diff (verify renames in Calls_Log)", "Pending"])
+        else:
+            print("Universe_Map already up to date (no Nifty 500 changes).")
+    except Exception as exc:
+        print(f"Universe sync warning: {exc}")
+
+
 def load_universe(ws_universe):
     rows = ws_universe.get_all_values()[1:]
     by_name, by_sym = {}, {}
@@ -249,11 +363,9 @@ def infer_sentiment(text: str) -> str:
 
 def extract_stock_from_headline(title: str, by_name: dict, by_sym: dict) -> str:
     clean = PUBLISHER_SUFFIX_RE.sub("", html.unescape(title)).strip()
-    # Check aliases first (longest first to avoid partial hits)
     for alias in sorted(ALIASES.keys(), key=len, reverse=True):
         if len(alias) >= 3 and re.search(rf"\b{re.escape(alias)}\b", clean, re.I):
             return ALIASES[alias]
-    # Check exact NSE symbols in headline
     for token in re.findall(r"\b[A-Z&]{3,12}\b", clean):
         if token.lower() in by_sym:
             return by_sym[token.lower()]
@@ -375,54 +487,6 @@ def parse_headline(title: str, tier: str, by_name: dict, by_sym: dict):
     return results
 
 
-def inherit_row_formatting(sh, ws, last_row: int, last_col_idx: int):
-    """Copies cell formatting & dropdown validation from Row 2 to all rows (never touches column widths/row heights)."""
-    if last_row <= 2:
-        return
-    sh.batch_update({
-        "requests": [
-            {
-                "copyPaste": {
-                    "source": {
-                        "sheetId": ws.id,
-                        "startRowIndex": 1,
-                        "endRowIndex": 2,
-                        "startColumnIndex": 0,
-                        "endColumnIndex": last_col_idx,
-                    },
-                    "destination": {
-                        "sheetId": ws.id,
-                        "startRowIndex": 2,
-                        "endRowIndex": last_row,
-                        "startColumnIndex": 0,
-                        "endColumnIndex": last_col_idx,
-                    },
-                    "pasteType": "PASTE_FORMAT",
-                }
-            },
-            {
-                "copyPaste": {
-                    "source": {
-                        "sheetId": ws.id,
-                        "startRowIndex": 1,
-                        "endRowIndex": 2,
-                        "startColumnIndex": 0,
-                        "endColumnIndex": last_col_idx,
-                    },
-                    "destination": {
-                        "sheetId": ws.id,
-                        "startRowIndex": 2,
-                        "endRowIndex": last_row,
-                        "startColumnIndex": 0,
-                        "endColumnIndex": last_col_idx,
-                    },
-                    "pasteType": "PASTE_DATA_VALIDATION",
-                }
-            },
-        ]
-    })
-
-
 def main():
     creds_info = json.loads(os.environ["GCP_SERVICE_ACCOUNT_JSON"])
     scopes = ["https://www.googleapis.com/auth/spreadsheets"]
@@ -435,20 +499,24 @@ def main():
     ws_noise = sh.worksheet("Noise_Meter")
     ws_universe = sh.worksheet("Universe_Map")
 
+    existing_review = ws_review.get_all_values()[1:]
+    review_headlines = {r[1].lower().strip() for r in existing_review if len(r) >= 2}
+
+    new_calls, new_reviews, new_noise, snapshot = [], [], [], []
+
+    # 1. Auto-sync Nifty 500 Universe_Map & log any rebalance diff (Added/Removed/Renamed)
+    sync_nifty500_universe(sh, ws_universe, review_headlines, new_reviews)
+
     by_name, by_sym = load_universe(ws_universe)
 
     existing_calls = ws_calls.get_all_values()[1:]
     date_keys = {f"{r[0]}|{(r[2] or r[1]).lower()}|{r[3].lower()}" for r in existing_calls if len(r) >= 4}
     call_keys = {f"{(r[2] or r[1]).lower()}|{r[3].lower()}|{r[5].lower()}|{r[7]}" for r in existing_calls if len(r) >= 8}
 
-    existing_review = ws_review.get_all_values()[1:]
-    review_headlines = {r[1].lower().strip() for r in existing_review if len(r) >= 2}
-
     existing_noise = ws_noise.get_all_values()[1:]
     noise_keys = {f"{r[0]}|{r[4].lower().strip()}" for r in existing_noise if len(r) >= 5}
 
     headers = {"User-Agent": "Mozilla/5.0 (compatible; EquityTrackerBot/1.0)"}
-    new_calls, new_reviews, new_noise, snapshot = [], [], [], []
 
     for source_name, tier, url in FEEDS:
         try:
