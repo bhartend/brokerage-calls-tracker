@@ -75,7 +75,7 @@ BROKERAGE_ALLOWLIST = [
 EXCLUDE_RE = re.compile(
     r"\b(fpi|fii|dii|foreign portfolio|foreign institutional|domestic institutional|"
     r"nifty\s*50?\s*closes?|sensex\s*closes?|opening bell|closing bell|market wrap|"
-    r"stocks to buy for \d{4}|top \d+ stocks|multibagger)\b",
+    r"stocks to buy for \d{4}|top \d+ stocks|multibagger|commodity bets?)\b",
     re.I,
 )
 
@@ -90,14 +90,17 @@ TARGET_RE = re.compile(r"(?:Rs\.?|₹)\s*([\d,]+(?:\.\d+)?)", re.I)
 PUBLISHER_SUFFIX_RE = re.compile(
     r"\s*(?:-|\||—)\s*(?:Livemint|Mint|Moneycontrol|Economic Times|ETMarkets|ET|"
     r"Business Standard|CNBC[- ]?TV18|NDTV Profit|Financial Express|Business Today|"
-    r"Business Upturn|Reuters|Bloomberg|Zee Business|Goodreturns|Upstox|Groww)\s*$",
+    r"Business Upturn|Reuters|Bloomberg|Zee Business|Goodreturns|Upstox|Groww|Invezz|"
+    r"Investment Guru India|TechnoSports Media Group)\s*$",
     re.I,
 )
 
 JUNK_STOCK_RE = re.compile(
-    r"\b(after|rally|which|exchange|stock to|stocks to|share price|market|sensex|nifty|"
+    r"(?:\b(?:after|rally|which|exchange|stocks?|share\s*price|market|sensex|nifty|"
     r"upside|downside|month|week|year|here|why|experts?|decode|under|above|below|today|"
-    r"tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
+    r"tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|target|rs|inr|"
+    r"short[- ]?term|long[- ]?term|dips?|likes?|picks?|bets?|value|that|these|those|"
+    r"gold|silver|copper|crude|commodity|for|with|from|into|over)\b|₹|\b20\d{2}\b)",
     re.I,
 )
 
@@ -147,6 +150,11 @@ ALIASES = {
     "manappuram finance": "MANAPPURAM",
     "indusind bank": "INDUSINDBK",
     "nestle": "NESTLEIND",
+    "bse": "BSE",
+    "r r kabel": "RRKABEL",
+    "rr kabel": "RRKABEL",
+    "shaily engineering": "SHAILY",
+    "unimech aerospace": "UNIMECH",
 }
 
 
@@ -199,11 +207,13 @@ def detect_brokerage(text: str) -> str:
 def clean_stock(raw: str) -> str:
     s = html.unescape(raw or "").strip()
     s = re.sub(r"^(?:on|for|in)\s+", "", s, flags=re.I)
+    s = re.sub(r"\s+(?:ltd|limited)\.?(?:\s+.*)?$", "", s, flags=re.I)
     s = re.sub(r"\s+(?:shares?|stock|target|with|post|after|ahead|says?|sees?|gets?|at|to)\b.*$", "", s, flags=re.I)
     s = s.strip(" .,:;-–—'\"")
     if not s or len(s) < 2 or len(s) > 45:
         return ""
-    if JUNK_STOCK_RE.search(s):
+    # Reject fragments starting with a digit (e.g., "2027 that...") or junk phrases
+    if re.match(r"^\d", s) or JUNK_STOCK_RE.search(s):
         return ""
     return s
 
@@ -282,6 +292,10 @@ def parse_clause(clause: str, full_title: str, tier: str, by_name: dict, by_sym:
         return None
 
     symbol = resolve_symbol(stock, by_name, by_sym)
+    # Strict gate: require a verified NSE symbol match so unparsed fragments go to Review_Queue
+    if not symbol:
+        return None
+
     return {
         "stock": stock,
         "symbol": symbol,
@@ -301,7 +315,6 @@ def parse_headline(title: str, tier: str, by_name: dict, by_sym: dict):
     clean = PUBLISHER_SUFFIX_RE.sub("", html.unescape(title)).strip()
     clean = re.sub(r"^buy,\s*sell\s*(?:or|/)\s*hold\s*:\s*", "", clean, flags=re.I)
 
-    # Split multi-call headlines like "Citi maintains sell on X; Motilal Oswal buys Y"
     clauses = [c.strip() for c in clean.split(";") if c.strip()]
     results = []
     for clause in clauses:
@@ -357,7 +370,7 @@ def main():
                     hk = title.lower()
                     if hk not in review_headlines:
                         review_headlines.add(hk)
-                        new_reviews.append([date_str, title, link, "Missing clear rating/brokerage/stock", "Pending"])
+                        new_reviews.append([date_str, title, link, "Unmatched symbol or missing rating/brokerage", "Pending"])
                     continue
 
                 for parsed in parsed_list:
@@ -395,12 +408,11 @@ def main():
         ws_calls.append_rows(new_calls, value_input_option="USER_ENTERED")
         all_rows = ws_calls.get_all_values()
         body = sorted(all_rows[1:], key=lambda x: x[0], reverse=True)
-        # Re-apply dynamic GOOGLEFINANCE and Implied_Upside_% formulas on every row
         for idx, r in enumerate(body, start=2):
             while len(r) < 15:
                 r.append("")
             r[8] = f'=IF(C{idx}="", "", IFERROR(GOOGLEFINANCE("NSE:"&C{idx}, "price"), ""))'
-            r[9] = f'=IF(OR(H{idx}="", I{idx}=""), "", (H{idx}-I{idx})/I{idx})'
+            r[9] = f'=IF(AND(ISNUMBER(H{idx}), ISNUMBER(I{idx}), I{idx}>0), (H{idx}-I{idx})/I{idx}, "")'
         ws_calls.update(f"A2:O{len(body) + 1}", body, value_input_option="USER_ENTERED")
         print(f"Appended {len(new_calls)} new calls and sorted Calls_Log.")
 
