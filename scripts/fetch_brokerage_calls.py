@@ -1,3 +1,4 @@
+import html
 import json
 import os
 import re
@@ -15,37 +16,137 @@ IST = timezone(timedelta(hours=5, minutes=30))
 FEEDS = [
     ("ET Markets Recos", "T2", "https://economictimes.indiatimes.com/markets/stocks/recos/rssfeeds/3053611.cms"),
     (
-        "Google News Brokerage",
+        "Google News Ratings",
         "T2",
         "https://news.google.com/rss/search?q="
-        + quote_plus('(buy OR sell OR hold OR neutral OR outperform OR overweight OR downgrade) "target price" NSE when:7d')
+        + quote_plus('("maintains buy" OR "maintains sell" OR "outperform" OR "underweight" OR "overweight" OR "downgrade" OR "upgrade") "target price" NSE when:7d')
+        + "&hl=en-IN&gl=IN&ceid=IN:en",
+    ),
+    (
+        "Google News Global Brokerages",
+        "T2",
+        "https://news.google.com/rss/search?q="
+        + quote_plus('("Goldman Sachs" OR "Morgan Stanley" OR "Citi" OR "JPMorgan" OR "Macquarie" OR "CLSA" OR "Jefferies" OR "HSBC" OR "Nomura" OR "UBS" OR "BofA") ("target" OR "buy" OR "sell" OR "hold") India stock when:7d')
+        + "&hl=en-IN&gl=IN&ceid=IN:en",
+    ),
+    (
+        "Google News Domestic Brokerages",
+        "T2",
+        "https://news.google.com/rss/search?q="
+        + quote_plus('("Motilal Oswal" OR "Nuvama" OR "ICICI Securities" OR "HDFC Securities" OR "Emkay" OR "Elara Capital" OR "Axis Direct" OR "Kotak Institutional" OR "Anand Rathi") ("buy" OR "sell" OR "target") when:7d')
         + "&hl=en-IN&gl=IN&ceid=IN:en",
     ),
 ]
 
+# Canonical brokerage name -> regex pattern to match in headline
+BROKERAGE_ALLOWLIST = [
+    ("Goldman Sachs", r"\bgoldman\s+sachs\b|\bgoldman\b"),
+    ("Morgan Stanley", r"\bmorgan\s+stanley\b"),
+    ("Citi", r"\bciti\b|\bcitigroup\b"),
+    ("JPMorgan", r"\bjp\s*morgan\b|\bjpm\b"),
+    ("Macquarie", r"\bmacquarie\b"),
+    ("CLSA", r"\bclsa\b"),
+    ("Jefferies", r"\bjefferies\b"),
+    ("HSBC", r"\bhsbc\b"),
+    ("Nomura", r"\bnomura\b"),
+    ("UBS", r"\bubs\b"),
+    ("BofA Securities", r"\bbofa\b|\bbank\s+of\s+america\b"),
+    ("Bernstein", r"\bbernstein\b"),
+    ("Motilal Oswal", r"\bmotilal\s+oswal\b|\bmofsl\b"),
+    ("Nuvama", r"\bnuvama\b"),
+    ("ICICI Securities", r"\bicici\s+securities\b|\bi-?sec\b"),
+    ("HDFC Securities", r"\bhdfc\s+securities\b"),
+    ("Kotak Institutional", r"\bkotak\s+institutional\b|\bkotak\s+securities\b"),
+    ("Emkay Global", r"\bemkay(?:\s+global)?\b"),
+    ("Elara Capital", r"\belara(?:\s+capital)?\b"),
+    ("Axis Direct", r"\baxis\s+direct\b|\baxis\s+securities\b"),
+    ("BOB Capital Markets", r"\bbob\s+capital\b|\bbobcaps\b"),
+    ("Anand Rathi", r"\banand\s+rathi\b"),
+    ("JM Financial", r"\bjm\s+financial\b"),
+    ("Prabhudas Lilladher", r"\bprabhudas\s+lilladher\b|\bpl\s+capital\b"),
+    ("Sharekhan", r"\bsharekhan\b"),
+    ("Nirmal Bang", r"\bnirmal\s+bang\b"),
+    ("Systematix", r"\bsystematix\b"),
+    ("Antique Stock Broking", r"\bantique\b"),
+    ("Centrum", r"\bcentrum\b"),
+    ("Geojit", r"\bgeojit\b"),
+]
+
 EXCLUDE_RE = re.compile(
     r"\b(fpi|fii|dii|foreign portfolio|foreign institutional|domestic institutional|"
-    r"nifty\s*50?\s*closes?|sensex\s*closes?|opening bell|closing bell|market wrap)\b",
+    r"nifty\s*50?\s*closes?|sensex\s*closes?|opening bell|closing bell|market wrap|"
+    r"stocks to buy for \d{4}|top \d+ stocks|multibagger)\b",
     re.I,
 )
+
 RATING_RE = re.compile(
-    r"\b(Buy|Accumulate|Outperform|Overweight|Add|Hold|Neutral|Reduce|Sell|Underperform)\b",
+    r"\b(High Conviction Outperform|Strong Buy|Buy|Accumulate|Outperform|Overweight|Add|"
+    r"Equal[- ]?weight|Hold|Neutral|Market Perform|Reduce|Sell|Underperform|Underweight)\b",
     re.I,
 )
+
 TARGET_RE = re.compile(r"(?:Rs\.?|₹)\s*([\d,]+(?:\.\d+)?)", re.I)
-BROKER_RE = re.compile(r"(?::|\s-\s|\bby\s)\s*([A-Za-z0-9 &'.]+?)(?:\s*$|\s*\()")
+
+PUBLISHER_SUFFIX_RE = re.compile(
+    r"\s*(?:-|\||—)\s*(?:Livemint|Mint|Moneycontrol|Economic Times|ETMarkets|ET|"
+    r"Business Standard|CNBC[- ]?TV18|NDTV Profit|Financial Express|Business Today|"
+    r"Business Upturn|Reuters|Bloomberg|Zee Business|Goodreturns|Upstox|Groww)\s*$",
+    re.I,
+)
+
+JUNK_STOCK_RE = re.compile(
+    r"\b(after|rally|which|exchange|stock to|stocks to|share price|market|sensex|nifty|"
+    r"upside|downside|month|week|year|here|why|experts?|decode|under|above|below|today|"
+    r"tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
+    re.I,
+)
 
 ALIASES = {
     "sbi": "SBIN",
     "hul": "HINDUNILVR",
     "tcs": "TCS",
     "l&t": "LT",
+    "l&t finance": "LTF",
+    "lt finance": "LTF",
     "m&m": "M&M",
     "bpcl": "BPCL",
     "hpcl": "HINDPETRO",
+    "ioc": "IOC",
     "ril": "RELIANCE",
     "reliance": "RELIANCE",
     "sun pharma": "SUNPHARMA",
+    "sun pharmaceutical": "SUNPHARMA",
+    "cg power": "CGPOWER",
+    "icici pru life": "ICICIPRULI",
+    "icici prudential life": "ICICIPRULI",
+    "alkem labs": "ALKEM",
+    "zen technologies": "ZENTEC",
+    "indegene": "INDGN",
+    "ultratech": "ULTRACEMCO",
+    "ultratech cement": "ULTRACEMCO",
+    "ultratech cements": "ULTRACEMCO",
+    "kotak bank": "KOTAKBANK",
+    "hdfc bank": "HDFCBANK",
+    "icici bank": "ICICIBANK",
+    "yes bank": "YESBANK",
+    "bank of baroda": "BANKBARODA",
+    "bob": "BANKBARODA",
+    "indigo": "INDIGO",
+    "dixon": "DIXON",
+    "bajaj finance": "BAJFINANCE",
+    "hindustan zinc": "HINDZINC",
+    "page industries": "PAGEIND",
+    "tata consumer": "TATACONSUM",
+    "tata elxsi": "TATAELXSI",
+    "castrol india": "CASTROLIND",
+    "devyani international": "DEVYANI",
+    "hyundai motor": "HYUNDAI",
+    "chalet hotels": "CHALET",
+    "bharat forge": "BHARATFORG",
+    "hdfc amc": "HDFCAMC",
+    "manappuram finance": "MANAPPURAM",
+    "indusind bank": "INDUSINDBK",
+    "nestle": "NESTLEIND",
 }
 
 
@@ -78,6 +179,8 @@ def resolve_symbol(stock: str, by_name: dict, by_sym: dict) -> str:
     if low in by_name:
         return by_name[low]
     n = norm_name(stock)
+    if not n or len(n) < 2:
+        return ""
     if n in by_name:
         return by_name[n]
     for k, v in by_name.items():
@@ -86,61 +189,99 @@ def resolve_symbol(stock: str, by_name: dict, by_sym: dict) -> str:
     return ""
 
 
-def parse_headline(title: str, tier: str, by_name: dict, by_sym: dict):
-    m = RATING_RE.search(title)
+def detect_brokerage(text: str) -> str:
+    for canonical, pat in BROKERAGE_ALLOWLIST:
+        if re.search(pat, text, re.I):
+            return canonical
+    return ""
+
+
+def clean_stock(raw: str) -> str:
+    s = html.unescape(raw or "").strip()
+    s = re.sub(r"^(?:on|for|in)\s+", "", s, flags=re.I)
+    s = re.sub(r"\s+(?:shares?|stock|target|with|post|after|ahead|says?|sees?|gets?|at|to)\b.*$", "", s, flags=re.I)
+    s = s.strip(" .,:;-–—'\"")
+    if not s or len(s) < 2 or len(s) > 45:
+        return ""
+    if JUNK_STOCK_RE.search(s):
+        return ""
+    return s
+
+
+def parse_clause(clause: str, full_title: str, tier: str, by_name: dict, by_sym: dict):
+    brokerage = detect_brokerage(clause) or detect_brokerage(full_title)
+    if not brokerage:
+        return None
+
+    m = RATING_RE.search(clause)
     if not m:
         return None
     raw_rating = m.group(1)
     low = raw_rating.lower()
-    if low in {"buy", "accumulate", "outperform", "overweight", "add"}:
+    if low in {"high conviction outperform", "strong buy", "buy", "accumulate", "outperform", "overweight", "add"}:
         bucket = "Buy/Bullish"
-    elif low in {"sell", "reduce", "underperform"}:
+    elif low in {"sell", "reduce", "underperform", "underweight"}:
         bucket = "Sell/Reduce"
     else:
         bucket = "Neutral/Hold"
 
-    if re.search(r"\binitiat", title, re.I):
+    if re.search(r"\binitiat", clause, re.I):
         call_type = "Initiation"
-    elif re.search(r"\bupgrad", title, re.I):
+    elif re.search(r"\bupgrad", clause, re.I):
         call_type = "Upgrade"
-    elif re.search(r"\bdowngrad", title, re.I):
+    elif re.search(r"\bdowngrad", clause, re.I):
         call_type = "Downgrade"
-    elif re.search(r"\brais|hike|cut|lower|revis", title, re.I):
+    elif re.search(r"\brais|hike|cut|lower|revis|lifts?|trims?", clause, re.I):
         call_type = "Target Change"
-    elif re.search(r"\bmaintain|retain|reiterate", title, re.I):
+    elif re.search(r"\bmaintain|retain|reiterate|keeps?|remains?", clause, re.I):
         call_type = "Reiterate"
     else:
         call_type = "Note"
 
-    if re.search(r"\bearning|q[1-4]|fy\d{2}|result|margin|ebitda|pat\b", title, re.I):
+    if re.search(r"\bearning|q[1-4]|fy\d{2}|result|margin|ebitda|pat\b", clause, re.I):
         catalyst = "Earnings"
-    elif re.search(r"\bcapex|expansion|capacity|plant|semiconductor", title, re.I):
+    elif re.search(r"\bcapex|expansion|capacity|plant|semiconductor", clause, re.I):
         catalyst = "Capex"
-    elif re.search(r"\bdeal|acquir|merger|m&a", title, re.I):
+    elif re.search(r"\bdeal|acquir|merger|m&a", clause, re.I):
         catalyst = "M&A"
-    elif re.search(r"\border\s+win|contract|tender", title, re.I):
+    elif re.search(r"\border\s+win|contract|tender", clause, re.I):
         catalyst = "Order Win"
-    elif re.search(r"\bsebi|rbi|regulat|notice|audit", title, re.I):
+    elif re.search(r"\bsebi|rbi|regulat|notice|audit", clause, re.I):
         catalyst = "Regulatory"
-    elif re.search(r"\bgovernance|resign|pledge", title, re.I):
+    elif re.search(r"\bgovernance|resign|pledge", clause, re.I):
         catalyst = "Governance"
     else:
         catalyst = "Rating"
 
     horizon = "Invest" if (call_type == "Initiation" or catalyst in {"Capex", "M&A", "Governance"}) else "Both"
-    if re.search(r"\btactical|intraday|weekly|short[- ]term|momentum\b", title, re.I):
+    if re.search(r"\btactical|intraday|weekly|short[- ]term|momentum\b", clause, re.I):
         horizon = "Trade"
 
-    tm = TARGET_RE.search(title)
+    tm = TARGET_RE.search(clause)
     target = float(tm.group(1).replace(",", "")) if tm else ""
 
-    bm = BROKER_RE.search(title)
-    brokerage = bm.group(1).strip() if bm else ""
+    # Pattern 1: "... on <Stock>" / "... for <Stock>"
+    stock = ""
+    sm = re.search(r"\b(?:on|for)\s+([A-Za-z0-9 &'.()-]+?)(?:,|;|\s+target|\s+with|\s+post|\s+after|\s+at|\s+tp\b|$)", clause, re.I)
+    if sm:
+        stock = clean_stock(sm.group(1))
 
-    sm = re.search(rf"{re.escape(raw_rating)}\s+([A-Za-z0-9 &.()-]+?)(?:,|\s+target|\s+with|:)", title, re.I)
-    stock = sm.group(1).strip() if sm else title[:40].strip()
+    # Pattern 2: "upgrades/downgrades <Stock> to <Rating>"
+    if not stock:
+        sm2 = re.search(r"\b(?:upgrades?|downgrades?|initiates?(?:\s+coverage)?(?:\s+on)?|backs?)\s+([A-Za-z0-9 &'.()-]+?)\s+to\s+", clause, re.I)
+        if sm2:
+            stock = clean_stock(sm2.group(1))
+
+    # Pattern 3: "<Rating> <Stock>"
+    if not stock:
+        sm3 = re.search(rf"{re.escape(raw_rating)}\s+([A-Za-z0-9 &'.()-]+?)(?:,|;|\s+target|\s+with|:|$)", clause, re.I)
+        if sm3:
+            stock = clean_stock(sm3.group(1))
+
+    if not stock:
+        return None
+
     symbol = resolve_symbol(stock, by_name, by_sym)
-
     return {
         "stock": stock,
         "symbol": symbol,
@@ -152,7 +293,22 @@ def parse_headline(title: str, tier: str, by_name: dict, by_sym: dict):
         "tier": tier,
         "horizon": horizon,
         "catalyst": catalyst,
+        "note": clause.strip(),
     }
+
+
+def parse_headline(title: str, tier: str, by_name: dict, by_sym: dict):
+    clean = PUBLISHER_SUFFIX_RE.sub("", html.unescape(title)).strip()
+    clean = re.sub(r"^buy,\s*sell\s*(?:or|/)\s*hold\s*:\s*", "", clean, flags=re.I)
+
+    # Split multi-call headlines like "Citi maintains sell on X; Motilal Oswal buys Y"
+    clauses = [c.strip() for c in clean.split(";") if c.strip()]
+    results = []
+    for clause in clauses:
+        parsed = parse_clause(clause, clean, tier, by_name, by_sym)
+        if parsed:
+            results.append(parsed)
+    return results
 
 
 def main():
@@ -169,8 +325,8 @@ def main():
     by_name, by_sym = load_universe(ws_universe)
 
     existing_calls = ws_calls.get_all_values()[1:]
-    date_keys = {f"{r[0]}|{r[1].lower()}|{r[3].lower()}" for r in existing_calls if len(r) >= 4}
-    call_keys = {f"{r[1].lower()}|{r[3].lower()}|{r[5].lower()}|{r[7]}" for r in existing_calls if len(r) >= 8}
+    date_keys = {f"{r[0]}|{(r[2] or r[1]).lower()}|{r[3].lower()}" for r in existing_calls if len(r) >= 4}
+    call_keys = {f"{(r[2] or r[1]).lower()}|{r[3].lower()}|{r[5].lower()}|{r[7]}" for r in existing_calls if len(r) >= 8}
 
     existing_review = ws_review.get_all_values()[1:]
     review_headlines = {r[1].lower().strip() for r in existing_review if len(r) >= 2}
@@ -184,7 +340,7 @@ def main():
             resp.raise_for_status()
             root = ET.fromstring(resp.content)
             for item in root.findall("./channel/item"):
-                title = (item.findtext("title") or "").strip()
+                title = html.unescape((item.findtext("title") or "").strip())
                 link = (item.findtext("link") or "").strip()
                 pub = (item.findtext("pubDate") or "").strip()
                 if not title or EXCLUDE_RE.search(title):
@@ -196,40 +352,42 @@ def main():
                     except Exception:
                         pass
 
-                parsed = parse_headline(title, tier, by_name, by_sym)
-                if not parsed or not parsed["brokerage"]:
+                parsed_list = parse_headline(title, tier, by_name, by_sym)
+                if not parsed_list:
                     hk = title.lower()
                     if hk not in review_headlines:
                         review_headlines.add(hk)
-                        new_reviews.append([date_str, title, link, "Missing rating/brokerage", "Pending"])
+                        new_reviews.append([date_str, title, link, "Missing clear rating/brokerage/stock", "Pending"])
                     continue
 
-                dk = f"{date_str}|{parsed['stock'].lower()}|{parsed['brokerage'].lower()}"
-                ck = f"{parsed['stock'].lower()}|{parsed['brokerage'].lower()}|{parsed['raw_rating'].lower()}|{parsed['target']}"
-                if dk in date_keys or ck in call_keys:
-                    continue
-                date_keys.add(dk)
-                call_keys.add(ck)
+                for parsed in parsed_list:
+                    id_key = (parsed["symbol"] or parsed["stock"]).lower()
+                    dk = f"{date_str}|{id_key}|{parsed['brokerage'].lower()}"
+                    ck = f"{id_key}|{parsed['brokerage'].lower()}|{parsed['raw_rating'].lower()}|{parsed['target']}"
+                    if dk in date_keys or ck in call_keys:
+                        continue
+                    date_keys.add(dk)
+                    call_keys.add(ck)
 
-                row = [
-                    date_str,
-                    parsed["stock"],
-                    parsed["symbol"],
-                    parsed["brokerage"],
-                    parsed["bucket"],
-                    parsed["raw_rating"],
-                    parsed["call_type"],
-                    parsed["target"],
-                    "",
-                    "",
-                    parsed["tier"],
-                    parsed["horizon"],
-                    parsed["catalyst"],
-                    title,
-                    link,
-                ]
-                new_calls.append(row)
-                snapshot.append(row)
+                    row = [
+                        date_str,
+                        parsed["stock"],
+                        parsed["symbol"],
+                        parsed["brokerage"],
+                        parsed["bucket"],
+                        parsed["raw_rating"],
+                        parsed["call_type"],
+                        parsed["target"],
+                        "",  # CMP_At_Call (formula added after sort)
+                        "",  # Implied_Upside_% (formula added after sort)
+                        parsed["tier"],
+                        parsed["horizon"],
+                        parsed["catalyst"],
+                        parsed["note"],
+                        link,
+                    ]
+                    new_calls.append(row)
+                    snapshot.append(row)
         except Exception as exc:
             print(f"Feed warning ({source_name}): {exc}")
 
@@ -237,12 +395,21 @@ def main():
         ws_calls.append_rows(new_calls, value_input_option="USER_ENTERED")
         all_rows = ws_calls.get_all_values()
         body = sorted(all_rows[1:], key=lambda x: x[0], reverse=True)
+        # Re-apply dynamic GOOGLEFINANCE and Implied_Upside_% formulas on every row
+        for idx, r in enumerate(body, start=2):
+            while len(r) < 15:
+                r.append("")
+            r[8] = f'=IF(C{idx}="", "", IFERROR(GOOGLEFINANCE("NSE:"&C{idx}, "price"), ""))'
+            r[9] = f'=IF(OR(H{idx}="", I{idx}=""), "", (H{idx}-I{idx})/I{idx})'
         ws_calls.update(f"A2:O{len(body) + 1}", body, value_input_option="USER_ENTERED")
-        print(f"Appended {len(new_calls)} new calls.")
+        print(f"Appended {len(new_calls)} new calls and sorted Calls_Log.")
 
     if new_reviews:
         ws_review.append_rows(new_reviews, value_input_option="USER_ENTERED")
-        print(f"Queued {len(new_reviews)} review items.")
+        rev_rows = ws_review.get_all_values()
+        rev_body = sorted(rev_rows[1:], key=lambda x: x[0], reverse=True)
+        ws_review.update(f"A2:E{len(rev_body) + 1}", rev_body, value_input_option="USER_ENTERED")
+        print(f"Queued {len(new_reviews)} review items and sorted Review_Queue.")
 
     os.makedirs("data", exist_ok=True)
     with open("data/latest_calls_snapshot.json", "w", encoding="utf-8") as f:
