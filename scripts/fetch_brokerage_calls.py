@@ -72,6 +72,32 @@ BROKERAGE_ALLOWLIST = [
     ("Geojit", r"\bgeojit\b"),
 ]
 
+# Business-channel & media outlets routed to Noise_Meter
+NOISE_CHANNELS = [
+    ("Zee Business", r"\bzee\s+business\b"),
+    ("CNBC Awaaz", r"\bcnbc\s+awaaz\b"),
+    ("CNBC-TV18", r"\bcnbc[- ]?tv18\b"),
+    ("ET Now Swadesh", r"\bet\s+now\s+swadesh\b"),
+    ("ET Now", r"\bet\s+now\b"),
+    ("NDTV Profit", r"\bndtv\s+profit\b"),
+    ("Biz Tak", r"\bbiz\s+tak\b"),
+    ("Livemint", r"\blivemint\b|\bmint\b"),
+    ("Business Standard", r"\bbusiness\s+standard\b"),
+    ("Economic Times", r"\beconomic\s+times\b|\betmarkets\b"),
+    ("Moneycontrol", r"\bmoneycontrol\b"),
+    ("Business Today", r"\bbusiness\s+today\b"),
+    ("Financial Express", r"\bfinancial\s+express\b"),
+]
+
+BULLISH_RE = re.compile(
+    r"\b(buy|bullish|rally|zoom|jump|surge|soar|upside|upgrade|outperform|overweight|top\s+pick|accumulate|record\s+high|multibagger)\b",
+    re.I,
+)
+BEARISH_RE = re.compile(
+    r"\b(sell|bearish|fall|drop|plunge|slip|downside|downgrade|underperform|underweight|reduce|weak|stress|loss|cut)\b",
+    re.I,
+)
+
 EXCLUDE_RE = re.compile(
     r"\b(fpi|fii|dii|foreign portfolio|foreign institutional|domestic institutional|"
     r"nifty\s*50?\s*closes?|sensex\s*closes?|opening bell|closing bell|market wrap|"
@@ -89,9 +115,9 @@ TARGET_RE = re.compile(r"(?:Rs\.?|₹)\s*([\d,]+(?:\.\d+)?)", re.I)
 
 PUBLISHER_SUFFIX_RE = re.compile(
     r"\s*(?:-|\||—)\s*(?:Livemint|Mint|Moneycontrol|Economic Times|ETMarkets|ET|"
-    r"Business Standard|CNBC[- ]?TV18|NDTV Profit|Financial Express|Business Today|"
-    r"Business Upturn|Reuters|Bloomberg|Zee Business|Goodreturns|Upstox|Groww|Invezz|"
-    r"Investment Guru India|TechnoSports Media Group)\s*$",
+    r"Business Standard|CNBC[- ]?TV18|CNBC Awaaz|ET Now Swadesh|ET Now|NDTV Profit|"
+    r"Financial Express|Business Today|Business Upturn|Reuters|Bloomberg|Zee Business|"
+    r"Biz Tak|Goodreturns|Upstox|Groww|Invezz|Investment Guru India|TechnoSports Media Group)\s*$",
     re.I,
 )
 
@@ -204,6 +230,36 @@ def detect_brokerage(text: str) -> str:
     return ""
 
 
+def detect_noise_channel(text: str) -> str:
+    for canonical, pat in NOISE_CHANNELS:
+        if re.search(pat, text, re.I):
+            return canonical
+    return ""
+
+
+def infer_sentiment(text: str) -> str:
+    bull = bool(BULLISH_RE.search(text))
+    bear = bool(BEARISH_RE.search(text))
+    if bull and not bear:
+        return "Bullish"
+    if bear and not bull:
+        return "Bearish"
+    return "Neutral"
+
+
+def extract_stock_from_headline(title: str, by_name: dict, by_sym: dict) -> str:
+    clean = PUBLISHER_SUFFIX_RE.sub("", html.unescape(title)).strip()
+    # Check aliases first (longest first to avoid partial hits)
+    for alias in sorted(ALIASES.keys(), key=len, reverse=True):
+        if len(alias) >= 3 and re.search(rf"\b{re.escape(alias)}\b", clean, re.I):
+            return ALIASES[alias]
+    # Check exact NSE symbols in headline
+    for token in re.findall(r"\b[A-Z&]{3,12}\b", clean):
+        if token.lower() in by_sym:
+            return by_sym[token.lower()]
+    return ""
+
+
 def clean_stock(raw: str) -> str:
     s = html.unescape(raw or "").strip()
     s = re.sub(r"^(?:on|for|in)\s+", "", s, flags=re.I)
@@ -212,7 +268,6 @@ def clean_stock(raw: str) -> str:
     s = s.strip(" .,:;-–—'\"")
     if not s or len(s) < 2 or len(s) > 45:
         return ""
-    # Reject fragments starting with a digit (e.g., "2027 that...") or junk phrases
     if re.match(r"^\d", s) or JUNK_STOCK_RE.search(s):
         return ""
     return s
@@ -270,19 +325,16 @@ def parse_clause(clause: str, full_title: str, tier: str, by_name: dict, by_sym:
     tm = TARGET_RE.search(clause)
     target = float(tm.group(1).replace(",", "")) if tm else ""
 
-    # Pattern 1: "... on <Stock>" / "... for <Stock>"
     stock = ""
     sm = re.search(r"\b(?:on|for)\s+([A-Za-z0-9 &'.()-]+?)(?:,|;|\s+target|\s+with|\s+post|\s+after|\s+at|\s+tp\b|$)", clause, re.I)
     if sm:
         stock = clean_stock(sm.group(1))
 
-    # Pattern 2: "upgrades/downgrades <Stock> to <Rating>"
     if not stock:
         sm2 = re.search(r"\b(?:upgrades?|downgrades?|initiates?(?:\s+coverage)?(?:\s+on)?|backs?)\s+([A-Za-z0-9 &'.()-]+?)\s+to\s+", clause, re.I)
         if sm2:
             stock = clean_stock(sm2.group(1))
 
-    # Pattern 3: "<Rating> <Stock>"
     if not stock:
         sm3 = re.search(rf"{re.escape(raw_rating)}\s+([A-Za-z0-9 &'.()-]+?)(?:,|;|\s+target|\s+with|:|$)", clause, re.I)
         if sm3:
@@ -292,7 +344,6 @@ def parse_clause(clause: str, full_title: str, tier: str, by_name: dict, by_sym:
         return None
 
     symbol = resolve_symbol(stock, by_name, by_sym)
-    # Strict gate: require a verified NSE symbol match so unparsed fragments go to Review_Queue
     if not symbol:
         return None
 
@@ -333,6 +384,7 @@ def main():
     sh = gc.open_by_key(os.environ["GSHEET_ID"])
     ws_calls = sh.worksheet("Calls_Log")
     ws_review = sh.worksheet("Review_Queue")
+    ws_noise = sh.worksheet("Noise_Meter")
     ws_universe = sh.worksheet("Universe_Map")
 
     by_name, by_sym = load_universe(ws_universe)
@@ -344,8 +396,11 @@ def main():
     existing_review = ws_review.get_all_values()[1:]
     review_headlines = {r[1].lower().strip() for r in existing_review if len(r) >= 2}
 
+    existing_noise = ws_noise.get_all_values()[1:]
+    noise_keys = {f"{r[0]}|{r[4].lower().strip()}" for r in existing_noise if len(r) >= 5}
+
     headers = {"User-Agent": "Mozilla/5.0 (compatible; EquityTrackerBot/1.0)"}
-    new_calls, new_reviews, snapshot = [], [], []
+    new_calls, new_reviews, new_noise, snapshot = [], [], [], []
 
     for source_name, tier, url in FEEDS:
         try:
@@ -367,10 +422,19 @@ def main():
 
                 parsed_list = parse_headline(title, tier, by_name, by_sym)
                 if not parsed_list:
-                    hk = title.lower()
-                    if hk not in review_headlines:
-                        review_headlines.add(hk)
-                        new_reviews.append([date_str, title, link, "Unmatched symbol or missing rating/brokerage", "Pending"])
+                    channel = detect_noise_channel(title)
+                    if channel:
+                        nk = f"{date_str}|{title.lower().strip()}"
+                        if nk not in noise_keys:
+                            noise_keys.add(nk)
+                            stock_guess = extract_stock_from_headline(title, by_name, by_sym)
+                            sentiment = infer_sentiment(title)
+                            new_noise.append([date_str, stock_guess, channel, sentiment, title, link])
+                    else:
+                        hk = title.lower()
+                        if hk not in review_headlines:
+                            review_headlines.add(hk)
+                            new_reviews.append([date_str, title, link, "Unmatched symbol or missing rating/brokerage", "Pending"])
                     continue
 
                 for parsed in parsed_list:
@@ -415,6 +479,13 @@ def main():
             r[9] = f'=IF(AND(ISNUMBER(H{idx}), ISNUMBER(I{idx}), I{idx}>0), (H{idx}-I{idx})/I{idx}, "")'
         ws_calls.update(f"A2:O{len(body) + 1}", body, value_input_option="USER_ENTERED")
         print(f"Appended {len(new_calls)} new calls and sorted Calls_Log.")
+
+    if new_noise:
+        ws_noise.append_rows(new_noise, value_input_option="USER_ENTERED")
+        noise_rows = ws_noise.get_all_values()
+        noise_body = sorted(noise_rows[1:], key=lambda x: x[0], reverse=True)
+        ws_noise.update(f"A2:F{len(noise_body) + 1}", noise_body, value_input_option="USER_ENTERED")
+        print(f"Appended {len(new_noise)} media mentions and sorted Noise_Meter.")
 
     if new_reviews:
         ws_review.append_rows(new_reviews, value_input_option="USER_ENTERED")
