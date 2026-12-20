@@ -2,7 +2,7 @@ name: Daily Brokerage Calls Tracker
 
 on:
   schedule:
-    - cron: "30 0 * * *"   # Daily at 00:30 UTC = 06:00 AM IST
+    - cron: "43 0 * * *"   # Daily at 00:43 UTC = 06:13 AM IST (off-peak minute)
   workflow_dispatch: {}
 
 permissions:
