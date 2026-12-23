@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import sys
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
@@ -15,6 +16,12 @@ from google.oauth2.service_account import Credentials
 
 IST = timezone(timedelta(hours=5, minutes=30))
 NIFTY500_CSV_URL = "https://archives.nseindia.com/content/indices/ind_nifty500list.csv"
+MIN_NIFTY500_ROWS = 450
+MAX_NIFTY500_REMOVALS_PER_RUN = 60
+BLANK_TARGET_DEDUP_DAYS = 14
+MAX_VALID_TARGET = 1_000_000.0
+SHEETS_EPOCH = datetime(1899, 12, 30)
+_AMBIGUOUS = "__AMBIGUOUS__"
 
 FEEDS = [
     ("ET Markets Recos", "T2", "https://economictimes.indiatimes.com/markets/stocks/recos/rssfeeds/3053611.cms"),
@@ -58,7 +65,7 @@ BROKERAGE_ALLOWLIST = [
     ("Motilal Oswal", r"\bmotilal\s+oswal\b|\bmofsl\b"),
     ("Nuvama", r"\bnuvama\b"),
     ("ICICI Securities", r"\bicici\s+securities\b|\bi-?sec\b"),
-    ("HDFC Securities", r"\bhdfc\s+securities\b"),
+    ("HDFC Securities", r"\bhdfc\s+securities\b|\bhdfc\s+sec\b"),
     ("Kotak Institutional", r"\bkotak\s+institutional\b|\bkotak\s+securities\b"),
     ("Emkay Global", r"\bemkay(?:\s+global)?\b"),
     ("Elara Capital", r"\belara(?:\s+capital)?\b"),
@@ -108,13 +115,42 @@ EXCLUDE_RE = re.compile(
     re.I,
 )
 
-RATING_RE = re.compile(
-    r"\b(High Conviction Outperform|Strong Buy|Buy|Accumulate|Outperform|Overweight|Add|"
-    r"Equal[- ]?weight|Hold|Neutral|Market Perform|Reduce|Sell|Underperform|Underweight)\b",
+_RATING_GROUP = (
+    r"(High Conviction Outperform|Strong Buy|Buy|Accumulate|Outperform|Overweight|Add|"
+    r"Equal[- ]?weight|Hold|Neutral|Market Perform|Reduce|Sell|Underperform|Underweight)"
+)
+RATING_RE = re.compile(rf"\b{_RATING_GROUP}\b", re.I)
+RATING_FROM_TO_RE = re.compile(
+    rf"\bfrom\s+['\"‘’“”]?{_RATING_GROUP}['\"‘’“”]?\s+to\s+['\"‘’“”]?{_RATING_GROUP}\b",
+    re.I,
+)
+RATING_ACTION_TO_RE = re.compile(
+    rf"\b(?:upgrad\w*|downgrad\w*|revis\w*|cut\w*|mov\w*|shift\w*|rais\w*|initiat\w*)\b[^;\n]{{0,60}}?\bto\s+['\"‘’“”]?{_RATING_GROUP}\b",
     re.I,
 )
 
-TARGET_RE = re.compile(r"(?:Rs\.?|₹)\s*([\d,]+(?:\.\d+)?)", re.I)
+_NUM_PAT = r"(?:\d{1,2}(?:,\d{2})*,\d{3}|\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+_NUM_GUARD = r"(?![.,]\d|,,|\.\.|\d)(?!\s*(?:cr|crore|crores|lakh|lakhs|mn|million|bn|billion|%|bps|x)\b)"
+_CURR_PAT = r"(?:rs\.?|₹|inr)"
+
+TARGET_TO_RE = re.compile(
+    rf"(?:target(?:\s+price)?|tp|pt)\b[^;\n]{{0,45}}?\bto\s+{_CURR_PAT}?\s*({_NUM_PAT}){_NUM_GUARD}",
+    re.I,
+)
+TARGET_DIRECT_RE = re.compile(
+    rf"(?:target(?:\s+price)?(?:\s+(?:of|at|is|:))?|tp(?:\s+(?:of|at|is|:))?)\s*{_CURR_PAT}?\s*({_NUM_PAT}){_NUM_GUARD}",
+    re.I,
+)
+TARGET_BEFORE_WORD_RE = re.compile(
+    rf"{_CURR_PAT}\s*({_NUM_PAT}){_NUM_GUARD}\s+(?:target(?:\s+price)?|tp)\b",
+    re.I,
+)
+TARGET_CURR_RE = re.compile(
+    rf"(?<!from\s)(?<!cmp\s)(?<!at\s){_CURR_PAT}\s*({_NUM_PAT}){_NUM_GUARD}",
+    re.I,
+)
+# Retained for callers importing TARGET_RE
+TARGET_RE = TARGET_CURR_RE
 
 PUBLISHER_SUFFIX_RE = re.compile(
     r"\s*(?:-|\||—)\s*(?:Livemint|Mint|Moneycontrol|Economic Times|ETMarkets|ET|"
@@ -133,14 +169,71 @@ JUNK_STOCK_RE = re.compile(
     re.I,
 )
 
+NOISE_SYMBOL_STOPWORDS = {
+    "ALL", "AND", "ANY", "ARE", "BIG", "BUY", "CAN", "FOR", "GET", "HAS", "HAD",
+    "HOW", "KEY", "LOW", "MAY", "NEW", "NOT", "NOW", "OUT", "OWN", "PAY", "PUT",
+    "RUN", "SAY", "SEE", "SET", "TOP", "TWO", "USE", "WAS", "WAY", "WHO", "WHY",
+    "WIN", "YES", "YET", "YOU", "BEST", "CALL", "DATA", "DEAL", "FUND", "HIGH",
+    "HOLD", "INTO", "LIVE", "MORE", "NEWS", "NEXT", "OVER", "RATE", "SELL", "TECH",
+    "THAT", "THIS", "TIME", "WEEK", "WILL", "WITH", "YEAR", "BANK", "AUTO", "FROM",
+}
+
+ISIN_RE = re.compile(r"^IN[A-Z0-9]{10}$")
+
+_NAME_DROP_TOKENS = {
+    "limited", "ltd", "pvt", "private", "india", "industries", "industry",
+    "corp", "corporation", "co", "the", "plc", "inc", "and",
+}
+_NAME_CANON_TOKENS = {
+    "labs": "laboratories",
+    "lab": "laboratories",
+    "laboratory": "laboratories",
+    "tech": "technologies",
+    "technology": "technologies",
+    "pharma": "pharmaceuticals",
+    "pharmaceutical": "pharmaceuticals",
+    "intl": "international",
+    "infra": "infrastructure",
+    "hospitals": "hospital",
+    "cements": "cement",
+    "paints": "paint",
+    "foods": "food",
+    "hotels": "hotel",
+    "tyres": "tyre",
+    "cables": "cable",
+    "pipes": "pipe",
+    "motors": "motor",
+    "chemicals": "chemical",
+    "communications": "communication",
+    "telecommunications": "telecom",
+    "enterprises": "enterprise",
+    "services": "service",
+    "solutions": "solution",
+    "holdings": "holding",
+    "properties": "property",
+    "developers": "developer",
+    "financiers": "financier",
+    "jewellers": "jeweller",
+}
+
 ALIASES = {
     "sbi": "SBIN",
+    "state bank of india": "SBIN",
+    "state bank": "SBIN",
     "hul": "HINDUNILVR",
+    "hindustan unilever": "HINDUNILVR",
     "tcs": "TCS",
     "l&t": "LT",
+    "larsen & toubro": "LT",
+    "larsen and toubro": "LT",
     "l&t finance": "LTF",
     "lt finance": "LTF",
+    "ltts": "LTTS",
     "m&m": "M&M",
+    "mahindra & mahindra": "M&M",
+    "mahindra and mahindra": "M&M",
+    "m&m fin": "M&MFIN",
+    "m&m finance": "M&MFIN",
     "bpcl": "BPCL",
     "hpcl": "HINDPETRO",
     "ioc": "IOC",
@@ -148,9 +241,16 @@ ALIASES = {
     "reliance": "RELIANCE",
     "sun pharma": "SUNPHARMA",
     "sun pharmaceutical": "SUNPHARMA",
+    "dr reddy": "DRREDDY",
+    "dr reddys": "DRREDDY",
+    "dr reddy's": "DRREDDY",
+    "divis": "DIVISLAB",
+    "divi's": "DIVISLAB",
+    "divis labs": "DIVISLAB",
     "cg power": "CGPOWER",
     "icici pru life": "ICICIPRULI",
     "icici prudential life": "ICICIPRULI",
+    "icici lombard": "ICICIGI",
     "alkem labs": "ALKEM",
     "zen technologies": "ZENTEC",
     "indegene": "INDGN",
@@ -158,14 +258,27 @@ ALIASES = {
     "ultratech cement": "ULTRACEMCO",
     "ultratech cements": "ULTRACEMCO",
     "kotak bank": "KOTAKBANK",
+    "kotak mahindra": "KOTAKBANK",
     "hdfc bank": "HDFCBANK",
+    "hdfc life": "HDFCLIFE",
+    "sbi life": "SBILIFE",
+    "sbi card": "SBICARD",
+    "sbi cards": "SBICARD",
     "icici bank": "ICICIBANK",
+    "idfc first": "IDFCFIRSTB",
     "yes bank": "YESBANK",
     "bank of baroda": "BANKBARODA",
     "bob": "BANKBARODA",
+    "pnb": "PNB",
+    "au bank": "AUBANK",
+    "au small finance": "AUBANK",
+    "chola finance": "CHOLAFIN",
+    "cholamandalam": "CHOLAFIN",
     "indigo": "INDIGO",
     "dixon": "DIXON",
     "bajaj finance": "BAJFINANCE",
+    "bajaj finserv": "BAJAJFINSV",
+    "bajaj auto": "BAJAJ-AUTO",
     "hindustan zinc": "HINDZINC",
     "page industries": "PAGEIND",
     "tata consumer": "TATACONSUM",
@@ -180,16 +293,209 @@ ALIASES = {
     "indusind bank": "INDUSINDBK",
     "nestle": "NESTLEIND",
     "bse": "BSE",
+    "iex": "IEX",
+    "mcx": "MCX",
+    "cdsl": "CDSL",
+    "cams": "CAMS",
+    "lic": "LICI",
+    "airtel": "BHARTIARTL",
+    "maruti": "MARUTI",
+    "power grid": "POWERGRID",
+    "powergrid": "POWERGRID",
+    "coal india": "COALINDIA",
+    "concor": "CONCOR",
+    "gcpl": "GODREJCP",
+    "jspl": "JINDALSTEL",
+    "vbl": "VBL",
+    "dmart": "DMART",
+    "naukri": "NAUKRI",
+    "paytm": "PAYTM",
+    "nykaa": "NYKAA",
+    "policybazaar": "POLICYBZR",
+    "ihcl": "INDHOTEL",
+    "indian hotels": "INDHOTEL",
+    "vodafone idea": "IDEA",
     "r r kabel": "RRKABEL",
     "rr kabel": "RRKABEL",
     "shaily engineering": "SHAILY",
     "unimech aerospace": "UNIMECH",
+    "hindustan aeronautics": "HAL",
+    "jio financial": "JIOFIN",
+    "jio fin": "JIOFIN",
+    "motherson": "MOTHERSON",
+    "lodha": "LODHA",
+    "macrotech": "LODHA",
+    "rec": "RECLTD",
+    "pfc": "PFC",
+    "irctc": "IRCTC",
+    "irfc": "IRFC",
+    "rvnl": "RVNL",
+    "bhel": "BHEL",
+    "bel": "BEL",
+    "hal": "HAL",
+    "max health": "MAXHEALTH",
+    "gsk pharma": "GLAXO",
+    "zydus": "ZYDUSLIFE",
+    "mankind": "MANKIND",
+    "pidilite": "PIDILITIND",
+    "360 one": "360ONE",
+    "3m india": "3MINDIA",
+}
+
+CALL_TYPE_RANK = {
+    "Note": 0,
+    "Reiterate": 1,
+    "Target Change": 2,
+    "Downgrade": 3,
+    "Upgrade": 3,
+    "Initiation": 4,
 }
 
 
 def norm_name(s: str) -> str:
-    s = re.sub(r"\b(limited|ltd|india|industries|industry|corp|corporation|co|the)\b\.?", " ", (s or "").lower())
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", s)).strip()
+    s = html.unescape(s or "").lower()
+    s = s.replace("’", "'").replace("‘", "'")
+    s = re.sub(r"'s\b", "", s)
+    s = s.replace("'", "").replace("&", " ")
+    s = re.sub(r"[^a-z0-9\s]", " ", s)
+    tokens = []
+    for tok in s.split():
+        if tok in _NAME_DROP_TOKENS:
+            continue
+        tokens.append(_NAME_CANON_TOKENS.get(tok, tok))
+    return " ".join(tokens)
+
+
+def normalize_rating_key(raw_rating: str) -> str:
+    return re.sub(r"[\s-]+", " ", (raw_rating or "").strip().lower())
+
+
+def normalize_target_number(val):
+    """Parse a target/CMP value into a clean positive float (< MAX_VALID_TARGET) or None."""
+    if val is None or val == "":
+        return None
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        f = float(val)
+        return f if 0 < f < MAX_VALID_TARGET else None
+    s = html.unescape(str(val)).strip()
+    if not s:
+        return None
+    s = re.sub(r"^(?:rs\.?|₹|inr)\s*", "", s, flags=re.I).strip()
+    if not re.fullmatch(_NUM_PAT, s):
+        return None
+    try:
+        f = float(s.replace(",", ""))
+    except ValueError:
+        return None
+    return f if 0 < f < MAX_VALID_TARGET else None
+
+
+def normalize_target_key(val) -> str:
+    num = normalize_target_number(val)
+    return f"{num:.2f}" if num is not None else ""
+
+
+def parse_target(text: str):
+    """Extract target price from headline/clause text, prioritizing explicit target context."""
+    for pat in (TARGET_TO_RE, TARGET_DIRECT_RE, TARGET_BEFORE_WORD_RE, TARGET_CURR_RE):
+        matches = list(pat.finditer(text or ""))
+        if not matches:
+            continue
+        # For bare currency fallback, prefer the last valid price in the clause
+        candidates = reversed(matches) if pat is TARGET_CURR_RE else matches
+        for m in candidates:
+            num = normalize_target_number(m.group(1))
+            if num is not None:
+                return num
+    return ""
+
+
+def parse_pub_date(pub: str, now_ist: datetime = None):
+    """Parse RSS/Atom pubDate into (YYYY-MM-DD in IST, ok_flag)."""
+    if now_ist is None:
+        now_ist = datetime.now(IST)
+    today_str = now_ist.strftime("%Y-%m-%d")
+    raw = (pub or "").strip()
+    if not raw:
+        return today_str, False
+
+    normalized = re.sub(r"\bIST\b", "+0530", raw)
+    dt = None
+    try:
+        dt = parsedate_to_datetime(normalized)
+    except Exception:
+        dt = None
+
+    if dt is None:
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except Exception:
+            dt = None
+
+    if dt is None:
+        for fmt in ("%Y-%m-%d", "%d %b %Y", "%d %B %Y", "%d/%m/%Y", "%d-%m-%Y"):
+            try:
+                dt = datetime.strptime(raw, fmt).replace(tzinfo=IST)
+                break
+            except ValueError:
+                continue
+
+    if dt is None:
+        print(f"Date parse warning: could not parse pubDate={raw!r}; falling back to {today_str}.")
+        return today_str, False
+
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    dt_ist = dt.astimezone(IST)
+    age_days = (now_ist.date() - dt_ist.date()).days
+    if age_days < -1 or age_days > 365:
+        print(f"Date parse warning: out-of-range pubDate={raw!r} -> {dt_ist.strftime('%Y-%m-%d')}; falling back to {today_str}.")
+        return today_str, False
+    return dt_ist.strftime("%Y-%m-%d"), True
+
+
+def normalize_sheet_date(val) -> str:
+    """Normalize a Google Sheet date cell (serial number, ISO, DD/MM/YYYY, etc.) to YYYY-MM-DD."""
+    if val is None or val == "":
+        return ""
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if 20000 <= val <= 80000:
+            return (SHEETS_EPOCH + timedelta(days=int(val))).strftime("%Y-%m-%d")
+        return ""
+    s = str(val).strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return s
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%d/%m/%Y", "%d-%m-%Y", "%d-%b-%Y", "%d %b %Y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(s, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return s
+
+
+def sanitize_cell_text(val):
+    """Prevent USER_ENTERED from treating untrusted text starting with =/+/-/@ as a formula."""
+    if isinstance(val, str) and val and val[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + val
+    return val
+
+
+def sanitize_row(row: list, formula_cols: set = None) -> list:
+    formula_cols = formula_cols or set()
+    return [
+        val if idx in formula_cols else sanitize_cell_text(val)
+        for idx, val in enumerate(row)
+    ]
+
+
+def col_idx_to_letter(col_count: int) -> str:
+    """Convert 1-indexed column count to A1 column letters (e.g. 15 -> 'O')."""
+    letters = []
+    n = col_count
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        letters.append(chr(ord("A") + rem))
+    return "".join(reversed(letters))
 
 
 def inherit_row_formatting(sh, ws, last_row: int, last_col_idx: int):
@@ -242,9 +548,9 @@ def inherit_row_formatting(sh, ws, last_row: int, last_col_idx: int):
 
 def sync_nifty500_universe(sh, ws_universe, review_headlines: set, new_reviews: list):
     """
-    Fetches official NSE Nifty 500 CSV, diffs against Universe_Map by ISIN Code
-    (catching additions, removals, and renames), updates Universe_Map if changed,
-    and queues a concise rebalance alert in Review_Queue.
+    Fetches official NSE Nifty 500 CSV, validates header/ISIN/row counts,
+    diffs against Universe_Map by ISIN Code (catching additions, removals, and renames),
+    updates Universe_Map if changed, and queues a concise rebalance alert in Review_Queue.
     """
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -253,13 +559,58 @@ def sync_nifty500_universe(sh, ws_universe, review_headlines: set, new_reviews: 
     try:
         resp = requests.get(NIFTY500_CSV_URL, headers=headers, timeout=20)
         resp.raise_for_status()
-        parsed_rows = [r for r in csv.reader(io.StringIO(resp.text)) if len(r) >= 5]
-        if len(parsed_rows) < 400:
-            print(f"Universe sync skipped: unexpected row count ({len(parsed_rows)}).")
+        text = resp.content.decode("utf-8-sig", errors="replace")
+        parsed_rows = [r for r in csv.reader(io.StringIO(text)) if len(r) >= 5]
+        if len(parsed_rows) < MIN_NIFTY500_ROWS:
+            print(f"Universe sync skipped: unexpected raw row count ({len(parsed_rows)}).")
             return
 
-        new_header = [c.strip() for c in parsed_rows[0][:5]]
-        new_body = [[c.strip() for c in r[:5]] for r in parsed_rows[1:] if r[2].strip() and r[4].strip()]
+        header_raw = [c.strip() for c in parsed_rows[0]]
+        header_low = [c.lower() for c in header_raw]
+
+        def _find_col(needle: str):
+            for i, h in enumerate(header_low):
+                if needle in h:
+                    return i
+            return None
+
+        idx_company = _find_col("company")
+        idx_industry = _find_col("industry")
+        idx_symbol = _find_col("symbol")
+        idx_series = _find_col("series")
+        idx_isin = _find_col("isin")
+        if None in (idx_company, idx_industry, idx_symbol, idx_series, idx_isin):
+            print(f"Universe sync skipped: unexpected CSV headers ({header_raw[:6]}).")
+            return
+
+        new_header = [
+            header_raw[idx_company],
+            header_raw[idx_industry],
+            header_raw[idx_symbol],
+            header_raw[idx_series],
+            header_raw[idx_isin],
+        ]
+        new_body = []
+        seen_isins = set()
+        for r in parsed_rows[1:]:
+            if max(idx_company, idx_industry, idx_symbol, idx_series, idx_isin) >= len(r):
+                continue
+            sym = r[idx_symbol].strip().upper()
+            isin = r[idx_isin].strip().upper()
+            if not sym or not ISIN_RE.match(isin) or isin in seen_isins:
+                continue
+            seen_isins.add(isin)
+            new_body.append([
+                r[idx_company].strip(),
+                r[idx_industry].strip(),
+                sym,
+                r[idx_series].strip().upper(),
+                isin,
+            ])
+
+        if len(new_body) < MIN_NIFTY500_ROWS:
+            print(f"Universe sync skipped: unexpected valid row count after validation ({len(new_body)}).")
+            return
 
         existing_all = ws_universe.get_all_values()
         existing_body = [r[:5] for r in existing_all[1:] if len(r) >= 5 and r[4].strip()]
@@ -276,9 +627,20 @@ def sync_nifty500_universe(sh, ws_universe, review_headlines: set, new_reviews: 
             if old_sym != new_sym or old_name != new_name:
                 renamed.append(f"{old_sym}->{new_sym}" if old_sym != new_sym else f"{new_sym} (name: {old_name} -> {new_name})")
 
+        if len(existing_body) >= 400 and len(removed) > MAX_NIFTY500_REMOVALS_PER_RUN:
+            print(
+                f"Universe sync aborted: suspiciously large removal count ({len(removed)} removed, "
+                f"old={len(existing_body)}, new={len(new_body)})."
+            )
+            return
+
         if not existing_body or added or removed or renamed:
             last_row = len(new_body) + 1
-            ws_universe.update(f"A1:E{last_row}", [new_header] + new_body, value_input_option="USER_ENTERED")
+            ws_universe.update(
+                range_name=f"A1:E{last_row}",
+                values=[new_header] + new_body,
+                value_input_option="USER_ENTERED",
+            )
             if len(existing_all) > last_row:
                 ws_universe.batch_clear([f"A{last_row + 1}:E{len(existing_all)}"])
             inherit_row_formatting(sh, ws_universe, last_row, 5)
@@ -303,38 +665,91 @@ def sync_nifty500_universe(sh, ws_universe, review_headlines: set, new_reviews: 
         print(f"Universe sync warning: {exc}")
 
 
+def _set_unique(mapping: dict, key: str, sym: str):
+    if not key:
+        return
+    if key not in mapping:
+        mapping[key] = sym
+    elif mapping[key] != sym:
+        mapping[key] = _AMBIGUOUS
+
+
 def load_universe(ws_universe):
     rows = ws_universe.get_all_values()[1:]
     by_name, by_sym = {}, {}
     for r in rows:
         if len(r) < 3:
             continue
-        company, _, sym = r[0].strip(), r[1].strip(), r[2].strip().upper()
+        company, sym = r[0].strip(), r[2].strip().upper()
         if not sym:
             continue
         by_sym[sym.lower()] = sym
         if company:
-            by_name[company.lower()] = sym
-            by_name[norm_name(company)] = sym
-    by_name.update(ALIASES)
+            _set_unique(by_name, company.lower(), sym)
+            _set_unique(by_name, norm_name(company), sym)
+    # Apply curated aliases (preserve exact alias keys + normalized variants)
+    missing_aliases = []
+    for alias, sym in ALIASES.items():
+        low_alias = alias.lower().strip()
+        by_name[low_alias] = sym
+        n_alias = norm_name(alias)
+        if n_alias:
+            by_name[n_alias] = sym
+        if sym.lower() not in by_sym:
+            missing_aliases.append(f"{alias}->{sym}")
+    if missing_aliases and by_sym:
+        print(f"Universe note: {len(missing_aliases)} alias targets outside current Universe_Map: {', '.join(missing_aliases[:10])}")
     return by_name, by_sym
 
 
 def resolve_symbol(stock: str, by_name: dict, by_sym: dict) -> str:
-    low = stock.lower().strip()
+    low = html.unescape(stock or "").lower().strip()
+    low = low.replace("’", "'").replace("‘", "'")
+    if not low:
+        return ""
     if low in by_sym:
         return by_sym[low]
-    if low in by_name:
+    if low in by_name and by_name[low] != _AMBIGUOUS:
         return by_name[low]
     n = norm_name(stock)
     if not n or len(n) < 2:
         return ""
-    if n in by_name:
+    if n in by_name and by_name[n] != _AMBIGUOUS:
         return by_name[n]
-    for k, v in by_name.items():
-        if len(k) >= 4 and (n.startswith(k) or k.startswith(n)):
-            return v
+
+    # Unambiguous compact (spaceless) match handles "PowerGrid" vs "Power Grid"
+    compact = n.replace(" ", "")
+    if len(compact) >= 4:
+        compact_matches = {
+            v for k, v in by_name.items()
+            if v != _AMBIGUOUS and k and k.replace(" ", "") == compact
+        }
+        if len(compact_matches) == 1:
+            return next(iter(compact_matches))
+
+    # Strict word-boundary prefix match, requiring both sides >= 4 chars and a unique symbol
+    if len(n) >= 4:
+        prefix_matches = {
+            v for k, v in by_name.items()
+            if v != _AMBIGUOUS and len(k) >= 4 and (n.startswith(k + " ") or k.startswith(n + " "))
+        }
+        if len(prefix_matches) == 1:
+            return next(iter(prefix_matches))
     return ""
+
+
+def is_ambiguous_symbol(stock: str, by_name: dict) -> bool:
+    low = html.unescape(stock or "").lower().strip()
+    n = norm_name(stock)
+    if by_name.get(low) == _AMBIGUOUS or by_name.get(n) == _AMBIGUOUS:
+        return True
+    if len(n) >= 4:
+        prefix_matches = {
+            v for k, v in by_name.items()
+            if v != _AMBIGUOUS and len(k) >= 4 and (n.startswith(k + " ") or k.startswith(n + " "))
+        }
+        return len(prefix_matches) > 1
+    return False
 
 
 def detect_brokerage(text: str) -> str:
@@ -367,22 +782,75 @@ def extract_stock_from_headline(title: str, by_name: dict, by_sym: dict) -> str:
         if len(alias) >= 3 and re.search(rf"\b{re.escape(alias)}\b", clean, re.I):
             return ALIASES[alias]
     for token in re.findall(r"\b[A-Z&]{3,12}\b", clean):
+        if token in NOISE_SYMBOL_STOPWORDS:
+            continue
         if token.lower() in by_sym:
             return by_sym[token.lower()]
     return ""
 
 
-def clean_stock(raw: str) -> str:
+def clean_stock(raw: str, by_name: dict = None, by_sym: dict = None) -> str:
     s = html.unescape(raw or "").strip()
+    s = s.replace("’", "'").replace("‘", "'")
     s = re.sub(r"^(?:on|for|in)\s+", "", s, flags=re.I)
     s = re.sub(r"\s+(?:ltd|limited)\.?(?:\s+.*)?$", "", s, flags=re.I)
     s = re.sub(r"\s+(?:shares?|stock|target|with|post|after|ahead|says?|sees?|gets?|at|to)\b.*$", "", s, flags=re.I)
+    s = re.sub(r"'s$", "", s, flags=re.I)
     s = s.strip(" .,:;-–—'\"")
     if not s or len(s) < 2 or len(s) > 45:
         return ""
+    if re.fullmatch(r"[\d.,%\s]+", s):
+        return ""
+    # Allow real companies that start with digits (3M India, 360 ONE) or contain
+    # words like "exchange" (IEX, MCX) when they directly resolve in Universe_Map.
+    if by_name is not None and by_sym is not None and resolve_symbol(s, by_name, by_sym):
+        return s
     if re.match(r"^\d", s) or JUNK_STOCK_RE.search(s):
         return ""
     return s
+
+
+def _is_false_rating_match(clause: str, m: re.Match) -> bool:
+    word = m.group(1).lower()
+    before = clause[:m.start()]
+    after = clause[m.end():]
+    if word == "buy" and re.match(r"^\s+back\b", after, re.I):
+        return True
+    if word == "sell" and re.match(r"^[-\s]off\b", after, re.I):
+        return True
+    if word == "hold" and re.match(r"^\s+(?:on|steady|up|back|firm|onto)\b", after, re.I):
+        return True
+    if word == "add" and (re.search(r"\bvalue\s+$", before, re.I) or re.match(r"^\s+(?:more|to|on)\b", after, re.I)):
+        return True
+    return False
+
+
+def extract_rating(clause: str) -> str:
+    """Extract the resulting rating, handling 'from X to Y' transitions accurately."""
+    m = RATING_FROM_TO_RE.search(clause)
+    if m:
+        return m.group(2)
+    m = RATING_ACTION_TO_RE.search(clause)
+    if m:
+        return m.group(1)
+    for match in RATING_RE.finditer(clause):
+        if not _is_false_rating_match(clause, match):
+            return match.group(1)
+    return ""
+
+
+def merge_continuation_clauses(raw_clauses: list) -> list:
+    """
+    Merge semicolon continuation fragments (e.g. ET's 'Buy X; target of Rs 500: Broker')
+    back onto their preceding rating clause without merging distinct stock calls.
+    """
+    merged = []
+    for c in raw_clauses:
+        if merged and not extract_rating(c):
+            merged[-1] = f"{merged[-1]}; {c}"
+        else:
+            merged.append(c)
+    return merged
 
 
 def parse_clause(clause: str, full_title: str, tier: str, by_name: dict, by_sym: dict):
@@ -390,11 +858,10 @@ def parse_clause(clause: str, full_title: str, tier: str, by_name: dict, by_sym:
     if not brokerage:
         return None
 
-    m = RATING_RE.search(clause)
-    if not m:
+    raw_rating = extract_rating(clause)
+    if not raw_rating:
         return None
-    raw_rating = m.group(1)
-    low = raw_rating.lower()
+    low = normalize_rating_key(raw_rating)
     if low in {"high conviction outperform", "strong buy", "buy", "accumulate", "outperform", "overweight", "add"}:
         bucket = "Buy/Bullish"
     elif low in {"sell", "reduce", "underperform", "underweight"}:
@@ -434,23 +901,27 @@ def parse_clause(clause: str, full_title: str, tier: str, by_name: dict, by_sym:
     if re.search(r"\btactical|intraday|weekly|short[- ]term|momentum\b", clause, re.I):
         horizon = "Trade"
 
-    tm = TARGET_RE.search(clause)
-    target = float(tm.group(1).replace(",", "")) if tm else ""
+    target = parse_target(clause)
 
     stock = ""
-    sm = re.search(r"\b(?:on|for)\s+([A-Za-z0-9 &'.()-]+?)(?:,|;|\s+target|\s+with|\s+post|\s+after|\s+at|\s+tp\b|$)", clause, re.I)
+    sm = re.search(r"\b(?:on|for)\s+([A-Za-z0-9 &'’‘.()-]+?)(?:,|;|\s+target|\s+with|\s+post|\s+after|\s+at|\s+tp\b|$)", clause, re.I)
     if sm:
-        stock = clean_stock(sm.group(1))
+        stock = clean_stock(sm.group(1), by_name, by_sym)
 
     if not stock:
-        sm2 = re.search(r"\b(?:upgrades?|downgrades?|initiates?(?:\s+coverage)?(?:\s+on)?|backs?)\s+([A-Za-z0-9 &'.()-]+?)\s+to\s+", clause, re.I)
+        sm2 = re.search(
+            r"\b(?:upgrades?|downgrades?|initiates?(?:\s+coverage)?(?:\s+on)?|backs?)\s+"
+            r"([A-Za-z0-9 &'’‘.()-]+?)\s+(?:from\s+.+?\s+)?to\s+",
+            clause,
+            re.I,
+        )
         if sm2:
-            stock = clean_stock(sm2.group(1))
+            stock = clean_stock(sm2.group(1), by_name, by_sym)
 
     if not stock:
-        sm3 = re.search(rf"{re.escape(raw_rating)}\s+([A-Za-z0-9 &'.()-]+?)(?:,|;|\s+target|\s+with|:|$)", clause, re.I)
+        sm3 = re.search(rf"{re.escape(raw_rating)}\s+([A-Za-z0-9 &'’‘.()-]+?)(?:,|;|\s+target|\s+with|:|$)", clause, re.I)
         if sm3:
-            stock = clean_stock(sm3.group(1))
+            stock = clean_stock(sm3.group(1), by_name, by_sym)
 
     if not stock:
         return None
@@ -474,17 +945,124 @@ def parse_clause(clause: str, full_title: str, tier: str, by_name: dict, by_sym:
     }
 
 
+def diagnose_unmatched_headline(title: str, by_name: dict, by_sym: dict) -> str:
+    clean = PUBLISHER_SUFFIX_RE.sub("", html.unescape(title)).strip()
+    if not detect_brokerage(clean):
+        return "Missing brokerage"
+    if not extract_rating(clean):
+        return "Missing rating"
+    sm = re.search(r"\b(?:on|for|upgrades?|downgrades?)\s+([A-Za-z0-9 &'’‘.()-]+?)(?:,|;|\s+to\b|\s+target|\s+with|:|$)", clean, re.I)
+    if sm:
+        candidate = clean_stock(sm.group(1), by_name, by_sym)
+        if candidate and is_ambiguous_symbol(candidate, by_name):
+            return f"Ambiguous symbol match ({candidate})"
+    return "Unmatched symbol (possible name variation or outside Nifty 500)"
+
+
 def parse_headline(title: str, tier: str, by_name: dict, by_sym: dict):
     clean = PUBLISHER_SUFFIX_RE.sub("", html.unescape(title)).strip()
     clean = re.sub(r"^buy,\s*sell\s*(?:or|/)\s*hold\s*:\s*", "", clean, flags=re.I)
 
-    clauses = [c.strip() for c in clean.split(";") if c.strip()]
+    raw_clauses = [c.strip() for c in clean.split(";") if c.strip()]
+    clauses = merge_continuation_clauses(raw_clauses)
     results = []
     for clause in clauses:
         parsed = parse_clause(clause, clean, tier, by_name, by_sym)
         if parsed:
             results.append(parsed)
     return results
+
+
+def canonical_entity_key(sym: str, stock: str, by_name: dict, by_sym: dict) -> str:
+    for candidate in (sym, stock):
+        c = (candidate or "").strip()
+        if not c:
+            continue
+        resolved = resolve_symbol(c, by_name, by_sym)
+        if resolved:
+            return resolved.lower()
+    return (sym or stock or "").strip().lower()
+
+
+def canonical_brokerage_key(brokerage: str) -> str:
+    b = (brokerage or "").strip()
+    if not b:
+        return ""
+    return (detect_brokerage(b) or b).lower()
+
+
+def _is_richer_call(new_row: list, existing_row: list) -> bool:
+    """Return True if a same-day call row contains more detail than an existing buffered row."""
+    new_has_target = normalize_target_number(new_row[7]) is not None
+    old_has_target = normalize_target_number(existing_row[7]) is not None
+    if new_has_target and not old_has_target:
+        return True
+    if old_has_target and not new_has_target:
+        return False
+    return CALL_TYPE_RANK.get(new_row[6], 0) > CALL_TYPE_RANK.get(existing_row[6], 0)
+
+
+def safe_merge_sort_write(
+    sh,
+    ws,
+    expected_existing_count: int,
+    new_rows: list,
+    min_cols: int,
+    label: str,
+    value_render_option: str = "FORMATTED_VALUE",
+    post_process=None,
+    formula_cols: set = None,
+):
+    """
+    Re-reads the worksheet, verifies row count did not shrink unexpectedly, merges
+    new_rows, sorts descending by normalized date, and writes once. Falls back to
+    append_rows (never overwriting existing data) if the re-read looks truncated/empty.
+    """
+    sanitized_new = [sanitize_row(r, formula_cols=formula_cols) for r in new_rows]
+    fresh_all = ws.get_all_values(value_render_option=value_render_option)
+    if not fresh_all or not any(str(c).strip() for c in fresh_all[0]):
+        print(f"{label} safety warning: header row missing/empty on re-read; appending without overwrite.")
+        ws.append_rows(sanitized_new, value_input_option="USER_ENTERED")
+        return
+
+    fresh_body = fresh_all[1:]
+    if len(fresh_body) < expected_existing_count:
+        print(
+            f"{label} safety warning: re-read returned {len(fresh_body)} rows "
+            f"(expected >= {expected_existing_count}); appending without overwrite."
+        )
+        ws.append_rows(sanitized_new, value_input_option="USER_ENTERED")
+        return
+
+    merged = list(fresh_body) + sanitized_new
+    if len(merged) < len(fresh_body):
+        print(f"{label} safety warning: merged row count shrank; aborting write.")
+        return
+
+    for r in merged:
+        if r:
+            norm_d = normalize_sheet_date(r[0])
+            if norm_d:
+                r[0] = norm_d
+
+    body = sorted(merged, key=lambda x: (x[0] if x else ""), reverse=True)
+    max_width = max([min_cols] + [len(r) for r in body])
+    for r in body:
+        while len(r) < max_width:
+            r.append("")
+
+    if post_process is not None:
+        post_process(body)
+
+    last_row = len(body) + 1
+    end_col = col_idx_to_letter(max_width)
+    ws.update(
+        range_name=f"A2:{end_col}{last_row}",
+        values=body,
+        value_input_option="USER_ENTERED",
+    )
+    inherit_row_formatting(sh, ws, last_row, min_cols)
+    print(f"Synced {len(new_rows)} new rows to {label} ({len(body)} total), sorted, and preserved formatting.")
 
 
 def main():
@@ -499,8 +1077,9 @@ def main():
     ws_noise = sh.worksheet("Noise_Meter")
     ws_universe = sh.worksheet("Universe_Map")
 
-    existing_review = ws_review.get_all_values()[1:]
-    review_headlines = {r[1].lower().strip() for r in existing_review if len(r) >= 2}
+    existing_review_all = ws_review.get_all_values()
+    existing_review = existing_review_all[1:] if existing_review_all else []
+    review_headlines = {r[1].lower().strip() for r in existing_review if len(r) >= 2 and r[1].strip()}
 
     new_calls, new_reviews, new_noise, snapshot = [], [], [], []
 
@@ -508,59 +1087,117 @@ def main():
     sync_nifty500_universe(sh, ws_universe, review_headlines, new_reviews)
 
     by_name, by_sym = load_universe(ws_universe)
+    if not by_sym:
+        raise RuntimeError("Universe_Map is empty; aborting to avoid misclassifying calls and flooding Review_Queue.")
 
-    existing_calls = ws_calls.get_all_values()[1:]
-    date_keys = {f"{r[0]}|{(r[2] or r[1]).lower()}|{r[3].lower()}" for r in existing_calls if len(r) >= 4}
-    call_keys = {f"{(r[2] or r[1]).lower()}|{r[3].lower()}|{r[5].lower()}|{r[7]}" for r in existing_calls if len(r) >= 8}
+    existing_calls_all = ws_calls.get_all_values(value_render_option="FORMULA")
+    existing_calls = existing_calls_all[1:] if existing_calls_all else []
 
-    existing_noise = ws_noise.get_all_values()[1:]
-    noise_keys = {f"{r[0]}|{r[4].lower().strip()}" for r in existing_noise if len(r) >= 5}
+    date_keys = set()
+    call_keys = set()
+    blank_target_dates = {}  # (entity, brokerage, rating) -> list[date_str]
+    existing_links = set()
+    audit_missing_sym = 0
+    audit_bad_target = 0
 
+    for r in existing_calls:
+        d_norm = normalize_sheet_date(r[0]) if len(r) >= 1 else ""
+        stock_raw = str(r[1]).strip() if len(r) >= 2 else ""
+        sym_raw = str(r[2]).strip() if len(r) >= 3 else ""
+        brok_raw = str(r[3]).strip() if len(r) >= 4 else ""
+        rating_raw = str(r[5]).strip() if len(r) >= 6 else ""
+        target_raw = r[7] if len(r) >= 8 else ""
+        link_raw = str(r[14]).strip().lower() if len(r) >= 15 else ""
+
+        if stock_raw and not sym_raw:
+            audit_missing_sym += 1
+        if str(target_raw).strip() and normalize_target_number(target_raw) is None:
+            audit_bad_target += 1
+
+        if link_raw:
+            existing_links.add(link_raw)
+        if not (stock_raw or sym_raw) or not brok_raw:
+            continue
+
+        ek = canonical_entity_key(sym_raw, stock_raw, by_name, by_sym)
+        bk = canonical_brokerage_key(brok_raw)
+        if d_norm:
+            date_keys.add(f"{d_norm}|{ek}|{bk}")
+        if rating_raw:
+            rk = normalize_rating_key(rating_raw)
+            tk = normalize_target_key(target_raw)
+            if tk:
+                call_keys.add(f"{ek}|{bk}|{rk}|{tk}")
+            elif d_norm:
+                blank_target_dates.setdefault((ek, bk, rk), []).append(d_norm)
+
+    if audit_missing_sym or audit_bad_target:
+        print(f"Calls_Log audit note: {audit_missing_sym} rows missing NSE_Symbol, {audit_bad_target} rows with malformed Target.")
+
+    existing_noise_all = ws_noise.get_all_values()
+    existing_noise = existing_noise_all[1:] if existing_noise_all else []
+    noise_keys = {
+        f"{normalize_sheet_date(r[0])}|{r[4].lower().strip()}"
+        for r in existing_noise
+        if len(r) >= 5 and r[4].strip()
+    }
+
+    now_ist = datetime.now(IST)
     headers = {"User-Agent": "Mozilla/5.0 (compatible; EquityTrackerBot/1.0)"}
+    feeds_succeeded = 0
+    feeds_failed = 0
+    feed_errors = []
+    items_seen = 0
+    date_parse_failures = 0
+    buffered_by_date_key = {}  # dk -> index in new_calls
 
     for source_name, tier, url in FEEDS:
         try:
             resp = requests.get(url, headers=headers, timeout=20)
             resp.raise_for_status()
             root = ET.fromstring(resp.content)
-            for item in root.findall("./channel/item"):
+            channel = root.find("./channel")
+            if channel is None:
+                raise ValueError("RSS XML missing <channel> element")
+            feeds_succeeded += 1
+
+            for item in channel.findall("item"):
+                items_seen += 1
                 title = html.unescape((item.findtext("title") or "").strip())
                 link = (item.findtext("link") or "").strip()
                 pub = (item.findtext("pubDate") or "").strip()
                 if not title or EXCLUDE_RE.search(title):
                     continue
-                date_str = datetime.now(IST).strftime("%Y-%m-%d")
-                if pub:
-                    try:
-                        date_str = parsedate_to_datetime(pub).astimezone(IST).strftime("%Y-%m-%d")
-                    except Exception:
-                        pass
+                date_str, date_ok = parse_pub_date(pub, now_ist)
+                if not date_ok:
+                    date_parse_failures += 1
 
                 parsed_list = parse_headline(title, tier, by_name, by_sym)
                 if not parsed_list:
-                    channel = detect_noise_channel(title)
-                    if channel:
+                    channel_name = detect_noise_channel(title)
+                    if channel_name:
                         nk = f"{date_str}|{title.lower().strip()}"
                         if nk not in noise_keys:
                             noise_keys.add(nk)
                             stock_guess = extract_stock_from_headline(title, by_name, by_sym)
                             sentiment = infer_sentiment(title)
-                            new_noise.append([date_str, stock_guess, channel, sentiment, title, link])
+                            new_noise.append([date_str, stock_guess, channel_name, sentiment, title, link])
                     else:
-                        hk = title.lower()
+                        hk = title.lower().strip()
                         if hk not in review_headlines:
                             review_headlines.add(hk)
-                            new_reviews.append([date_str, title, link, "Unmatched symbol or missing rating/brokerage", "Pending"])
+                            reason = diagnose_unmatched_headline(title, by_name, by_sym)
+                            new_reviews.append([date_str, title, link, reason, "Pending"])
                     continue
 
+                link_key = link.lower().strip()
                 for parsed in parsed_list:
-                    id_key = (parsed["symbol"] or parsed["stock"]).lower()
-                    dk = f"{date_str}|{id_key}|{parsed['brokerage'].lower()}"
-                    ck = f"{id_key}|{parsed['brokerage'].lower()}|{parsed['raw_rating'].lower()}|{parsed['target']}"
-                    if dk in date_keys or ck in call_keys:
-                        continue
-                    date_keys.add(dk)
-                    call_keys.add(ck)
+                    id_key = canonical_entity_key(parsed["symbol"], parsed["stock"], by_name, by_sym)
+                    bk = canonical_brokerage_key(parsed["brokerage"])
+                    rk = normalize_rating_key(parsed["raw_rating"])
+                    tk = normalize_target_key(parsed["target"])
+                    dk = f"{date_str}|{id_key}|{bk}"
+                    ck = f"{id_key}|{bk}|{rk}|{tk}"
 
                     row = [
                         date_str,
@@ -579,46 +1216,123 @@ def main():
                         parsed["note"],
                         link,
                     ]
+
+                    if dk in buffered_by_date_key:
+                        buf_idx = buffered_by_date_key[dk]
+                        if _is_richer_call(row, new_calls[buf_idx]):
+                            new_calls[buf_idx] = row
+                            snapshot[buf_idx] = row
+                            if tk:
+                                call_keys.add(ck)
+                        continue
+
+                    if dk in date_keys:
+                        continue
+                    if link_key and link_key in existing_links:
+                        continue
+                    if tk:
+                        if ck in call_keys:
+                            continue
+                    else:
+                        prior_dates = blank_target_dates.get((id_key, bk, rk), [])
+                        is_recent_dup = False
+                        try:
+                            cur_dt = datetime.strptime(date_str, "%Y-%m-%d").date()
+                            for pd in prior_dates:
+                                try:
+                                    if abs((cur_dt - datetime.strptime(pd, "%Y-%m-%d").date()).days) <= BLANK_TARGET_DEDUP_DAYS:
+                                        is_recent_dup = True
+                                        break
+                                except ValueError:
+                                    continue
+                        except ValueError:
+                            pass
+                        if is_recent_dup:
+                            continue
+
+                    date_keys.add(dk)
+                    if link_key:
+                        existing_links.add(link_key)
+                    if tk:
+                        call_keys.add(ck)
+                    else:
+                        blank_target_dates.setdefault((id_key, bk, rk), []).append(date_str)
+
+                    buffered_by_date_key[dk] = len(new_calls)
                     new_calls.append(row)
                     snapshot.append(row)
         except Exception as exc:
-            print(f"Feed warning ({source_name}): {exc}")
+            feeds_failed += 1
+            msg = f"{source_name}: {exc}"
+            feed_errors.append(msg)
+            print(f"Feed warning ({msg})")
+
+    print(
+        f"Feed summary: {feeds_succeeded}/{len(FEEDS)} succeeded, {feeds_failed} failed, "
+        f"{items_seen} items seen, {date_parse_failures} date fallbacks."
+    )
+
+    if feeds_succeeded == 0:
+        print("All feeds failed; skipping snapshot overwrite and exiting non-zero.")
+        sys.exit(1)
 
     if new_calls:
-        ws_calls.append_rows(new_calls, value_input_option="USER_ENTERED")
-        all_rows = ws_calls.get_all_values()
-        body = sorted(all_rows[1:], key=lambda x: x[0], reverse=True)
-        for idx, r in enumerate(body, start=2):
-            while len(r) < 15:
-                r.append("")
-            r[8] = f'=IF(C{idx}="", "", IFERROR(GOOGLEFINANCE("NSE:"&C{idx}, "price"), ""))'
-            r[9] = f'=IF(AND(ISNUMBER(H{idx}), ISNUMBER(I{idx}), I{idx}>0), (H{idx}-I{idx})/I{idx}, "")'
-        last_calls_row = len(body) + 1
-        ws_calls.update(f"A2:O{last_calls_row}", body, value_input_option="USER_ENTERED")
-        inherit_row_formatting(sh, ws_calls, last_calls_row, 15)
-        print(f"Appended {len(new_calls)} new calls, sorted Calls_Log, and preserved formatting.")
+        def _apply_calls_formulas(body: list):
+            for idx, r in enumerate(body, start=2):
+                # Preserve manually entered / frozen numeric CMP_At_Call values.
+                cmp_val = r[8]
+                if cmp_val == "" or (isinstance(cmp_val, str) and cmp_val.startswith("=")):
+                    r[8] = f'=IF(C{idx}="", "", IFERROR(GOOGLEFINANCE("NSE:"&C{idx}, "price"), ""))'
+                upside_val = r[9]
+                if upside_val == "" or (isinstance(upside_val, str) and upside_val.startswith("=")):
+                    r[9] = f'=IF(AND(ISNUMBER(H{idx}), ISNUMBER(I{idx}), I{idx}>0), (H{idx}-I{idx})/I{idx}, "")'
+
+        safe_merge_sort_write(
+            sh,
+            ws_calls,
+            expected_existing_count=len(existing_calls),
+            new_rows=new_calls,
+            min_cols=15,
+            label="Calls_Log",
+            value_render_option="FORMULA",
+            post_process=_apply_calls_formulas,
+        )
 
     if new_noise:
-        ws_noise.append_rows(new_noise, value_input_option="USER_ENTERED")
-        noise_rows = ws_noise.get_all_values()
-        noise_body = sorted(noise_rows[1:], key=lambda x: x[0], reverse=True)
-        last_noise_row = len(noise_body) + 1
-        ws_noise.update(f"A2:F{last_noise_row}", noise_body, value_input_option="USER_ENTERED")
-        inherit_row_formatting(sh, ws_noise, last_noise_row, 6)
-        print(f"Appended {len(new_noise)} media mentions, sorted Noise_Meter, and preserved formatting.")
+        safe_merge_sort_write(
+            sh,
+            ws_noise,
+            expected_existing_count=len(existing_noise),
+            new_rows=new_noise,
+            min_cols=6,
+            label="Noise_Meter",
+        )
 
     if new_reviews:
-        ws_review.append_rows(new_reviews, value_input_option="USER_ENTERED")
-        rev_rows = ws_review.get_all_values()
-        rev_body = sorted(rev_rows[1:], key=lambda x: x[0], reverse=True)
-        last_rev_row = len(rev_body) + 1
-        ws_review.update(f"A2:E{last_rev_row}", rev_body, value_input_option="USER_ENTERED")
-        inherit_row_formatting(sh, ws_review, last_rev_row, 5)
-        print(f"Queued {len(new_reviews)} review items, sorted Review_Queue, and preserved formatting.")
+        safe_merge_sort_write(
+            sh,
+            ws_review,
+            expected_existing_count=len(existing_review),
+            new_rows=new_reviews,
+            min_cols=5,
+            label="Review_Queue",
+        )
 
     os.makedirs("data", exist_ok=True)
     with open("data/latest_calls_snapshot.json", "w", encoding="utf-8") as f:
-        json.dump({"synced_at": datetime.now(IST).isoformat(), "new_calls": snapshot}, f, indent=2)
+        json.dump(
+            {
+                "synced_at": datetime.now(IST).isoformat(),
+                "feeds_succeeded": feeds_succeeded,
+                "feeds_failed": feeds_failed,
+                "feed_errors": feed_errors,
+                "items_seen": items_seen,
+                "date_parse_failures": date_parse_failures,
+                "new_calls": snapshot,
+            },
+            f,
+            indent=2,
+        )
 
 
 if __name__ == "__main__":

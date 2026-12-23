@@ -8,9 +8,14 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: brokerage-calls-sync
+  cancel-in-progress: false
+
 jobs:
   sync-calls:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -19,7 +24,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install requests gspread google-auth
+        run: pip install "requests>=2.31,<3" "gspread>=5.12,<7" "google-auth>=2.23,<3"
 
       - name: Fetch, parse, and sync brokerage calls
         env:
@@ -31,6 +36,6 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add -A
+          git add data/latest_calls_snapshot.json
           git diff --staged --quiet || git commit -m "chore: daily brokerage calls sync"
           git push
