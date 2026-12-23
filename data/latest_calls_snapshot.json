@@ -1,4 +1,61 @@
 {
-  "synced_at": "2026-12-23T12:01:34.762461+05:30",
-  "new_calls": []
+  "synced_at": "2026-12-24T05:15:14.481692+05:30",
+  "feeds_succeeded": 4,
+  "feeds_failed": 0,
+  "feed_errors": [],
+  "items_seen": 280,
+  "date_parse_failures": 34,
+  "new_calls": [
+    [
+      "2026-12-24",
+      "Dr Reddy's Laboratories",
+      "DRREDDY",
+      "Goldman Sachs",
+      "Buy/Bullish",
+      "buy",
+      "Target Change",
+      "",
+      "",
+      "",
+      "T2",
+      "Both",
+      "Rating",
+      "Elara recommends buy on Dr Reddy\u2019s Laboratories; Goldman raises target on Varun Beverages",
+      "https://economictimes.indiatimes.com/markets/stocks/recos/buy-sell-or-hold-elara-recommends-buy-on-dr-reddys-laboratories-goldman-raises-target-on-varun-beverages/articleshow/124932572.cms"
+    ],
+    [
+      "2026-12-10",
+      "Meesho",
+      "MEESHO",
+      "Goldman Sachs",
+      "Sell/Reduce",
+      "sell",
+      "Note",
+      "",
+      "",
+      "",
+      "T2",
+      "Both",
+      "Rating",
+      "Peak XV, Elevation Capital sell Meesho shares worth Rs 1,866 crore; Goldman Sachs, among buyers - The Economic Times",
+      "https://news.google.com/rss/articles/CBMi-AFBVV95cUxOUVNkbkxoOHphM2EwR0JwQzd3aVpROHhPZ3poYU9ldHlFWHhxTi1NWG9JTVpPamdaVHhwYUM3NU55X0VaekdUNjNHQ2dZNnZLMUJRZWJsMWJCU3RYUTJXYndIMWNBcTBOWllWVEw1NEk5X0Nxa3Itdkh5UGJkZ1dDSjdWTFNfTEhZRzV2VkZDWjRWOVdIb3FvX181Tl9DeXdBZ3JoN3JBREZtcFMyUXRUTUNUbXg1S0E3SVh2OFQxT3JubzNXRXNrLURBbTNCa3NOZjJlTmNsRlZWTHE2YkpIT0NTN1RtcHpzUmxKVEhpQy0zYjZmX2lIM9IB_gFBVV95cUxNaWhjb1F4dzBzWjExb3J3dEZqdnBTdmR1QV81TmdOOXQ2Xzg1QVpvNVBmeWdjLVBVdklvVm43TWN6dzZldGFMR2Y1Y2k1WEZpVGM2MFJWdTRNeWhMcFItSkZnZHFoZnVBaU1nbHRjbno3TmdrSHFaaUdKOEhfRFRSYkpEWDF1WjJ4V1pBeUMxdTBxS2E4WkE4T1BQbUI4ZlpzRU9sNnpib19XYXItd1NhU2pEMjJJemVvZWozMFYxNHdpVmxUSnVQNGZfOVN4Y1ZEZFc2Zl9rTTE4X1Z5U3B0WDVJNklXQ3dUMVhWU0xneGM3RFZpQmp1a1NkVk82Zw?oc=5"
+    ],
+    [
+      "2026-12-21",
+      "Vishal Megamart",
+      "VMM",
+      "Motilal Oswal",
+      "Buy/Bullish",
+      "Buy",
+      "Note",
+      115.0,
+      "",
+      "",
+      "T2",
+      "Both",
+      "Rating",
+      "Buy Vishal Megamart Ltd For Target Rs.115 by Motilal Oswal Financial Services Ltd",
+      "https://news.google.com/rss/articles/CBMiygFBVV95cUxOUXpZMnRZeDRnY1RVNDNYY0pyN0RDN2REUHlMb0JrUldSaWRWd1Y2cXdCaWt3Q05XYWo0d01iVXl4ek5IWDNNTnNJSzRVcVNzRGJROWYwWVRsekJsNDFRVFgtT05QbFZGRXJ3VzM4VGRTVzljRFhEZVljSlFMdDVmemc4dG9GZWdlZnpjS2VzWGFjcFVzUWRkQUdhYzNVREJjaFJ6LTdJNFdyYWVHMnh1TjBnX2pWeGZlTHFDYlJZVjZqUHI4RmtoRHBB?oc=5"
+    ]
+  ]
 }
