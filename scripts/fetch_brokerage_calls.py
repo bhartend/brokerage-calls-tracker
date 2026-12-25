@@ -21,6 +21,30 @@ YAHOO_CHART_URL_TEMPLATE = "https://query1.finance.yahoo.com/v8/finance/chart/{s
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 GEMINI_API_URL_TEMPLATE = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 MAX_GEMINI_FALLBACK_PER_RUN = 25
+GEMINI_MAX_HEADLINE_AGE_DAYS = 45
+NON_NSE_TICKER_RE = re.compile(
+    r"\b(?:NASDAQ|NYSE|AMEX|LSE|TSX|ASX|HKEX|HKG|SSE|SZSE|SGX|OTCMKTS|OTCBB|CRYPTO|BINANCE)\s*:",
+    re.I,
+)
+CORP_NON_CALL_RE = re.compile(
+    r"\b(?:related\s+party\s+transaction|rpt\b|agm\b|egm\b|annual\s+general\s+meeting|"
+    r"extraordinary\s+general\s+meeting|board\s+meeting\s+outcome|postal\s+ballot|"
+    r"voting\s+results?|scrutinizer|book\s+closure|record\s+date|dividend\s+record|"
+    r"trading\s+window|closure\s+of\s+trading\s+window|newspaper\s+publication|"
+    r"investor\s+presentation|earnings\s+call\s+transcript|audio\s+recording|"
+    r"disclosure\s+under\s+regulation\s+\d+|reg\.?\s*30\b|sebi\s*\(lodr\)|"
+    r"compliance\s+certificate|loss\s+of\s+share\s+certificate|duplicate\s+share\s+certificate|"
+    r"allotment\s+of\s+equity|esop\s+allotment|intimation\s+of\s+schedule|"
+    r"analyst\s+meet\s+intimation|press\s+release|notice\s+of\s+the\b)\b",
+    re.I,
+)
+CALL_CUE_RE = re.compile(
+    r"\b(?:buy|sell|hold|neutral|reduce|accumulate|add|overweight|underweight|"
+    r"outperform|underperform|equal[- ]?weight|market\s+perform|strong\s+buy|"
+    r"upgrade\w*|downgrade\w*|initiat\w*|reiterate\w*|maintain\w*|retain\w*|"
+    r"target(?:\s+price)?|tp\b|upside|downside|brokerage|rating\w*|coverage|reco(?:s|mmendation)?)\b",
+    re.I,
+)
 MIN_NIFTY500_ROWS = 450
 MAX_NIFTY500_REMOVALS_PER_RUN = 60
 BLANK_TARGET_DEDUP_DAYS = 14
@@ -592,6 +616,51 @@ def parse_pub_date(pub: str, now_ist: datetime = None):
         print(f"Date parse warning: out-of-range pubDate={raw!r} -> {dt_ist.strftime('%Y-%m-%d')}; falling back to {today_str}.")
         return today_str, False
     return dt_ist.strftime("%Y-%m-%d"), True
+
+
+def is_stale_for_gemini(
+    date_str: str,
+    date_ok: bool = True,
+    raw_pub: str = "",
+    now_ist: datetime = None,
+    max_age_days: int = GEMINI_MAX_HEADLINE_AGE_DAYS,
+) -> bool:
+    """Return True if a headline had an out-of-range/unparseable pubDate or is older than max_age_days."""
+    if now_ist is None:
+        now_ist = datetime.now(IST)
+    if not date_ok and (raw_pub or "").strip():
+        return True
+    norm_d = normalize_sheet_date(date_str)
+    if not norm_d:
+        return False
+    try:
+        parsed_date = datetime.strptime(norm_d, "%Y-%m-%d").date()
+    except ValueError:
+        return True
+    age_days = (now_ist.date() - parsed_date).days
+    return age_days < -1 or age_days > max_age_days
+
+
+def gemini_prefilter_reason(
+    title: str,
+    date_str: str = "",
+    date_ok: bool = True,
+    raw_pub: str = "",
+    now_ist: datetime = None,
+    max_age_days: int = GEMINI_MAX_HEADLINE_AGE_DAYS,
+) -> str:
+    """
+    Return a skip reason if a headline should not consume Gemini fallback budget,
+    or "" if it is eligible for Gemini extraction.
+    """
+    if is_stale_for_gemini(date_str, date_ok=date_ok, raw_pub=raw_pub, now_ist=now_ist, max_age_days=max_age_days):
+        return "stale_or_bad_pubdate"
+    text = html.unescape(title or "")
+    if NON_NSE_TICKER_RE.search(text):
+        return "non_nse_ticker"
+    if CORP_NON_CALL_RE.search(text) and not CALL_CUE_RE.search(text):
+        return "corp_non_call"
+    return ""
 
 
 def normalize_sheet_date(val) -> str:
@@ -1656,6 +1725,9 @@ def reprocess_review_rows(
         existing_calls, by_name, by_sym
     )
     gemini_used = 0
+    skipped_stale = 0
+    skipped_non_nse = 0
+    now_ist = datetime.now(IST)
     promoted = []
     resolved_indices = []
     remaining = []
@@ -1667,7 +1739,7 @@ def reprocess_review_rows(
     for idx, r in enumerate(review_rows):
         if len(r) < 2:
             continue
-        date_str = normalize_sheet_date(r[0]) or datetime.now(IST).strftime("%Y-%m-%d")
+        date_str = normalize_sheet_date(r[0]) or now_ist.strftime("%Y-%m-%d")
         title = html.unescape(str(r[1]).strip())
         link = str(r[2]).strip() if len(r) >= 3 else ""
         reason = str(r[3]).strip() if len(r) >= 4 else ""
@@ -1681,19 +1753,29 @@ def reprocess_review_rows(
         parsed_list = parse_headline(title, tier, by_name, by_sym)
         gemini_note = ""
         if not parsed_list:
-            if effective_key and gemini_used < max_gemini_calls:
-                gemini_used += 1
-                gem_parsed, gem_reason = extract_call_with_gemini(
-                    title, tier, by_name, by_sym, api_key=effective_key
+            if effective_key:
+                prefilter = gemini_prefilter_reason(
+                    title, date_str=date_str, date_ok=True, raw_pub="", now_ist=now_ist
                 )
-                if gem_parsed:
-                    parsed_list = [gem_parsed]
+                if prefilter:
+                    if prefilter == "stale_or_bad_pubdate":
+                        skipped_stale += 1
+                    else:
+                        skipped_non_nse += 1
+                    gemini_note = f"Gemini skipped ({prefilter})"
+                elif gemini_used < max_gemini_calls:
+                    gemini_used += 1
+                    gem_parsed, gem_reason = extract_call_with_gemini(
+                        title, tier, by_name, by_sym, api_key=effective_key
+                    )
+                    if gem_parsed:
+                        parsed_list = [gem_parsed]
+                    else:
+                        gemini_note = gem_reason
                 else:
-                    gemini_note = gem_reason
-            elif not effective_key:
-                gemini_note = "gemini_skipped_no_key"
+                    gemini_note = "gemini_budget_reached"
             else:
-                gemini_note = "gemini_budget_reached"
+                gemini_note = "gemini_skipped_no_key"
 
         if not parsed_list:
             combined_reason = reason or diagnose_unmatched_headline(title, by_name, by_sym)
@@ -1766,6 +1848,8 @@ def reprocess_review_rows(
         "resolved_indices": resolved_indices,
         "remaining": remaining,
         "gemini_used": gemini_used,
+        "skipped_stale": skipped_stale,
+        "skipped_non_nse": skipped_non_nse,
     }
 
 
@@ -1937,6 +2021,8 @@ def main(argv=None):
     gemini_max_calls = int(raw_gemini_max) if raw_gemini_max.isdigit() else MAX_GEMINI_FALLBACK_PER_RUN
     gemini_calls_used = 0
     gemini_promoted = 0
+    gemini_skipped_stale = 0
+    gemini_skipped_non_nse = 0
     close_price_cache = {}
     buffered_by_date_key = {}  # dk -> index in new_calls
 
@@ -1974,14 +2060,28 @@ def main(argv=None):
                         continue
 
                     gemini_reason = ""
-                    if gemini_api_key and gemini_calls_used < gemini_max_calls:
-                        gemini_calls_used += 1
-                        gem_parsed, gemini_reason = extract_call_with_gemini(
-                            title, tier, by_name, by_sym, api_key=gemini_api_key
+                    if gemini_api_key:
+                        prefilter = gemini_prefilter_reason(
+                            title,
+                            date_str=date_str,
+                            date_ok=date_ok,
+                            raw_pub=pub,
+                            now_ist=now_ist,
                         )
-                        if gem_parsed:
-                            parsed_list = [gem_parsed]
-                            gemini_promoted += 1
+                        if prefilter:
+                            if prefilter == "stale_or_bad_pubdate":
+                                gemini_skipped_stale += 1
+                            else:
+                                gemini_skipped_non_nse += 1
+                            gemini_reason = f"Gemini skipped ({prefilter})"
+                        elif gemini_calls_used < gemini_max_calls:
+                            gemini_calls_used += 1
+                            gem_parsed, gemini_reason = extract_call_with_gemini(
+                                title, tier, by_name, by_sym, api_key=gemini_api_key
+                            )
+                            if gem_parsed:
+                                parsed_list = [gem_parsed]
+                                gemini_promoted += 1
 
                     if not parsed_list:
                         hk = title.lower().strip()
@@ -2057,19 +2157,21 @@ def main(argv=None):
     print(
         f"Feed summary: {feeds_succeeded}/{len(FEEDS)} succeeded, {feeds_failed} failed, "
         f"{items_seen} items seen, {date_parse_failures} date fallbacks, "
-        f"{gemini_calls_used} Gemini calls ({gemini_promoted} promoted)."
+        f"{gemini_calls_used} Gemini calls ({gemini_promoted} promoted, "
+        f"{gemini_skipped_stale} skipped stale, {gemini_skipped_non_nse} skipped non-NSE/non-call)."
     )
 
     if feeds_succeeded == 0:
         print("All feeds failed; skipping snapshot overwrite and exiting non-zero.")
         sys.exit(1)
 
+    ensure_calls_log_extra_headers(ws_calls, existing_calls_all[0] if existing_calls_all else [])
+
     if new_calls:
         for row in new_calls:
             if row[15] == "":
                 row[15] = fetch_nse_close_price(str(row[2]), str(row[0]), cache=close_price_cache)
         apply_revision_tracking(new_calls, target_history, by_name, by_sym)
-        ensure_calls_log_extra_headers(ws_calls, existing_calls_all[0] if existing_calls_all else [])
         safe_merge_sort_write(
             sh,
             ws_calls,
@@ -2114,6 +2216,8 @@ def main(argv=None):
                 "date_parse_failures": date_parse_failures,
                 "gemini_calls_used": gemini_calls_used,
                 "gemini_promoted": gemini_promoted,
+                "gemini_skipped_stale": gemini_skipped_stale,
+                "gemini_skipped_non_nse": gemini_skipped_non_nse,
                 "new_calls": snapshot,
             },
             f,
