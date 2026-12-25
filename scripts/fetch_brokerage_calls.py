@@ -24,6 +24,7 @@ DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 FALLBACK_GEMINI_MODEL = "gemini-2.5-flash"
 GEMINI_API_URL_TEMPLATE = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 MAX_GEMINI_FALLBACK_PER_RUN = 25
+DEFAULT_GEMINI_BATCH_SIZE = 12
 GEMINI_MAX_HEADLINE_AGE_DAYS = 45
 GEMINI_MIN_CALL_INTERVAL_SECONDS = 1.0
 GEMINI_MAX_TRANSIENT_RETRIES = 2
@@ -93,6 +94,18 @@ GEMINI_RESPONSE_SCHEMA = {
         "horizon_fit",
         "confidence",
     ],
+}
+
+GEMINI_BATCH_RESPONSE_SCHEMA = {
+    "type": "ARRAY",
+    "items": {
+        "type": "OBJECT",
+        "properties": {
+            "id": {"type": "INTEGER"},
+            **GEMINI_RESPONSE_SCHEMA["properties"],
+        },
+        "required": ["id", *GEMINI_RESPONSE_SCHEMA["required"]],
+    },
 }
 
 FEEDS = [
@@ -1343,6 +1356,17 @@ def _env_nonneg_int(name: str, default: int) -> int:
         return default
 
 
+def _env_pos_int(name: str, default: int) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val >= 1 else default
+    except ValueError:
+        return default
+
+
 def _is_hard_quota_429(status, snippet: str) -> bool:
     if status != 429:
         return False
@@ -1389,12 +1413,10 @@ def _sanitize_error_text(raw: str, api_key: str = "", max_len: int = 240) -> str
     return snippet
 
 
-def extract_call_with_gemini(
-    title: str,
-    tier: str,
-    by_name: dict,
-    by_sym: dict,
-    api_key: str = None,
+def _call_gemini_json(
+    prompt: str,
+    response_schema: dict,
+    api_key: str,
     model: str = None,
     timeout: int = 20,
     max_retries: int = None,
@@ -1403,37 +1425,25 @@ def extract_call_with_gemini(
     sleep_fn=time.sleep,
 ):
     """
-    Optional Gemini REST API fallback for headlines that fail primary regex parsing.
-    Silently skipped (no network call, no crash) when GEMINI_API_KEY is unset.
+    Send a structured-JSON Gemini generateContent request using x-goog-api-key header.
     Falls back to FALLBACK_GEMINI_MODEL once if the primary model returns 404 or a
     model-unavailable 400 error. Fails fast on HTTP 429 RESOURCE_EXHAUSTED so the
     caller's circuit-breaker can halt further Gemini calls for the run; retries
     transient 503 / non-quota 429 errors with capped exponential backoff + jitter.
+    Returns (parsed_json_or_None, error_reason_str).
     """
-    key = (os.environ.get("GEMINI_API_KEY") if api_key is None else api_key) or ""
-    key = key.strip()
-    if not key:
-        return None, "gemini_skipped_no_key"
-
     primary_model = (model or os.environ.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL).strip()
     fallback_model = (os.environ.get("GEMINI_FALLBACK_MODEL") or FALLBACK_GEMINI_MODEL).strip()
     retries = _env_nonneg_int("GEMINI_MAX_TRANSIENT_RETRIES", GEMINI_MAX_TRANSIENT_RETRIES) if max_retries is None else max(0, int(max_retries))
     base_delay = _env_nonneg_float("GEMINI_BACKOFF_BASE_SECONDS", GEMINI_BACKOFF_BASE_SECONDS) if backoff_base is None else max(0.0, float(backoff_base))
     cap_delay = _env_nonneg_float("GEMINI_MAX_BACKOFF_SECONDS", GEMINI_MAX_BACKOFF_SECONDS) if max_backoff is None else max(0.0, float(max_backoff))
 
-    prompt = (
-        "Extract a single Indian equity brokerage research call from this headline as strict JSON. "
-        "If the headline is not a single brokerage rating call, or any required fact is unclear/missing, "
-        "set confidence to 'low'. Never invent target prices or symbols. "
-        "target_price_inr must be a number in INR or null.\n\n"
-        f"Headline: {title}"
-    )
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
             "temperature": 0,
             "responseMimeType": "application/json",
-            "responseSchema": GEMINI_RESPONSE_SCHEMA,
+            "responseSchema": response_schema,
         },
     }
 
@@ -1448,13 +1458,13 @@ def extract_call_with_gemini(
         while True:
             resp = None
             try:
-                resp = _post_gemini_request(model_name, key, body, timeout)
+                resp = _post_gemini_request(model_name, api_key, body, timeout)
                 resp.raise_for_status()
                 data = resp.json()
                 break
             except Exception as exc:
                 err_resp = getattr(exc, "response", None) or resp
-                status, snippet = _sanitize_gemini_error(err_resp, api_key=key)
+                status, snippet = _sanitize_gemini_error(err_resp, api_key=api_key)
                 is_http_err = status is not None or type(exc).__name__ == "HTTPError"
                 if is_http_err:
                     can_fallback = (
@@ -1484,7 +1494,7 @@ def extract_call_with_gemini(
                     print(f"Gemini {status_label} (model={model_name}){detail}")
                     reason_status = f"HTTPError {status}" if status is not None else "HTTPError"
                     return None, f"Gemini error ({reason_status}{detail})"
-                msg = _sanitize_error_text(str(exc), api_key=key, max_len=200)
+                msg = _sanitize_error_text(str(exc), api_key=api_key, max_len=200)
                 print(f"Gemini request error (model={model_name}, {type(exc).__name__}): {msg}")
                 return None, f"Gemini error ({type(exc).__name__})"
         if not switch_to_fallback:
@@ -1499,8 +1509,176 @@ def extract_call_with_gemini(
         payload = _parse_gemini_json_text(text)
     except Exception as exc:
         return None, f"Gemini error ({type(exc).__name__})"
+    return payload, ""
 
+
+def extract_call_with_gemini(
+    title: str,
+    tier: str,
+    by_name: dict,
+    by_sym: dict,
+    api_key: str = None,
+    model: str = None,
+    timeout: int = 20,
+    max_retries: int = None,
+    backoff_base: float = None,
+    max_backoff: float = None,
+    sleep_fn=time.sleep,
+):
+    """
+    Optional single-headline Gemini REST API fallback for headlines that fail primary
+    regex parsing. Silently skipped (no network call, no crash) when GEMINI_API_KEY is unset.
+    """
+    key = (os.environ.get("GEMINI_API_KEY") if api_key is None else api_key) or ""
+    key = key.strip()
+    if not key:
+        return None, "gemini_skipped_no_key"
+
+    prompt = (
+        "Extract a single Indian equity brokerage research call from this headline as strict JSON. "
+        "If the headline is not a single brokerage rating call, or any required fact is unclear/missing, "
+        "set confidence to 'low'. Never invent target prices or symbols. "
+        "target_price_inr must be a number in INR or null.\n\n"
+        f"Headline: {title}"
+    )
+    payload, err = _call_gemini_json(
+        prompt,
+        GEMINI_RESPONSE_SCHEMA,
+        api_key=key,
+        model=model,
+        timeout=timeout,
+        max_retries=max_retries,
+        backoff_base=backoff_base,
+        max_backoff=max_backoff,
+        sleep_fn=sleep_fn,
+    )
+    if err:
+        return None, err
     return validate_gemini_extraction(payload, title, tier, by_name, by_sym)
+
+
+def _normalize_batch_items(items: list) -> list:
+    normalized = []
+    seen_ids = set()
+    for idx, item in enumerate(items or []):
+        if not isinstance(item, dict):
+            continue
+        raw_id = item.get("id", idx)
+        if isinstance(raw_id, bool):
+            item_id = idx
+        elif isinstance(raw_id, int):
+            item_id = raw_id
+        elif isinstance(raw_id, str) and raw_id.strip().isdigit():
+            item_id = int(raw_id.strip())
+        else:
+            item_id = idx
+        while item_id in seen_ids:
+            item_id += 1
+        seen_ids.add(item_id)
+        normalized.append((item_id, str(item.get("title") or ""), str(item.get("tier") or "T2")))
+    return normalized
+
+
+def _parse_gemini_batch_response(payload, normalized_items: list, by_name: dict, by_sym: dict):
+    """
+    Match a Gemini JSON array response back to input items by integer `id`.
+    Returns (results_by_id, batch_error). Unknown extra IDs are ignored; duplicate or
+    missing IDs fail individually without discarding valid items in the same batch.
+    """
+    if not isinstance(payload, list):
+        err = "Gemini: non-array batch JSON response"
+        return {item_id: (None, err) for item_id, _, _ in normalized_items}, err
+
+    valid_ids = {item_id for item_id, _, _ in normalized_items}
+    entries_by_id = {}
+    duplicate_ids = set()
+
+    for entry in payload:
+        if not isinstance(entry, dict):
+            continue
+        raw_id = entry.get("id")
+        if isinstance(raw_id, bool):
+            continue
+        if isinstance(raw_id, int):
+            entry_id = raw_id
+        elif isinstance(raw_id, str) and raw_id.strip().isdigit():
+            entry_id = int(raw_id.strip())
+        else:
+            continue
+        if entry_id not in valid_ids:
+            continue
+        if entry_id in entries_by_id or entry_id in duplicate_ids:
+            entries_by_id.pop(entry_id, None)
+            duplicate_ids.add(entry_id)
+            continue
+        entries_by_id[entry_id] = entry
+
+    results = {}
+    for item_id, title, tier in normalized_items:
+        if item_id in duplicate_ids:
+            results[item_id] = (None, "Gemini: duplicate item id in batch response")
+        elif item_id not in entries_by_id:
+            results[item_id] = (None, "Gemini: missing item id in batch response")
+        else:
+            results[item_id] = validate_gemini_extraction(
+                entries_by_id[item_id], title, tier, by_name, by_sym
+            )
+    return results, ""
+
+
+def extract_calls_batch_with_gemini(
+    items: list,
+    by_name: dict,
+    by_sym: dict,
+    api_key: str = None,
+    model: str = None,
+    timeout: int = 30,
+    max_retries: int = None,
+    backoff_base: float = None,
+    max_backoff: float = None,
+    sleep_fn=time.sleep,
+):
+    """
+    Batched Gemini REST API fallback for multiple un-regexed headlines in a single call.
+    Each entry in `items` is a dict with keys: `id` (int), `title` (str), optional `tier` (str).
+    Returns (results_by_id, batch_error) where results_by_id maps `id` -> (parsed_or_None, reason).
+    Silently skipped (no network call, no crash) when GEMINI_API_KEY is unset.
+    """
+    normalized_items = _normalize_batch_items(items)
+    if not normalized_items:
+        return {}, ""
+
+    key = (os.environ.get("GEMINI_API_KEY") if api_key is None else api_key) or ""
+    key = key.strip()
+    if not key:
+        return {item_id: (None, "gemini_skipped_no_key") for item_id, _, _ in normalized_items}, "gemini_skipped_no_key"
+
+    payload_items = [
+        {"id": item_id, "headline": title}
+        for item_id, title, _ in normalized_items
+    ]
+    prompt = (
+        "Extract Indian equity brokerage research calls from the JSON list of headlines below. "
+        "Return a JSON array with one object per input headline, keeping the exact matching integer `id`. "
+        "For each item: if it is not a single brokerage rating call, or any required fact is unclear/missing, "
+        "set confidence to 'low'. Never invent target prices or symbols. "
+        "target_price_inr must be a number in INR or null.\n\n"
+        f"Headlines:\n{json.dumps(payload_items, ensure_ascii=False)}"
+    )
+    payload, err = _call_gemini_json(
+        prompt,
+        GEMINI_BATCH_RESPONSE_SCHEMA,
+        api_key=key,
+        model=model,
+        timeout=timeout,
+        max_retries=max_retries,
+        backoff_base=backoff_base,
+        max_backoff=max_backoff,
+        sleep_fn=sleep_fn,
+    )
+    if err:
+        return {item_id: (None, err) for item_id, _, _ in normalized_items}, err
+    return _parse_gemini_batch_response(payload, normalized_items, by_name, by_sym)
 
 
 def parse_clause(clause: str, full_title: str, tier: str, by_name: dict, by_sym: dict):
@@ -1889,13 +2067,14 @@ def reprocess_review_rows(
     api_key: str = None,
     tier: str = "T2",
     max_gemini_calls: int = MAX_GEMINI_FALLBACK_PER_RUN,
+    batch_size: int = None,
     price_fetcher=None,
     pacing_seconds: float = None,
     sleep_fn=time.sleep,
 ) -> dict:
     """
     Pure helper to test/reprocess existing Pending Review_Queue rows with regex first,
-    then optional Gemini fallback (skipped silently if api_key/GEMINI_API_KEY is unset).
+    then optional batched Gemini fallback (skipped silently if api_key/GEMINI_API_KEY is unset).
     Returns {"promoted": [...], "resolved_indices": [...], "remaining": [...], "gemini_used": int, ...}.
     Never mutates Google Sheets.
     """
@@ -1910,71 +2089,18 @@ def reprocess_review_rows(
     skipped_circuit_open = 0
     circuit_open = False
     pace = _env_nonneg_float("GEMINI_MIN_CALL_INTERVAL_SECONDS", GEMINI_MIN_CALL_INTERVAL_SECONDS) if pacing_seconds is None else max(0.0, float(pacing_seconds))
+    eff_batch_size = _env_pos_int("GEMINI_BATCH_SIZE", DEFAULT_GEMINI_BATCH_SIZE) if batch_size is None else max(1, int(batch_size))
     now_ist = datetime.now(IST)
     promoted = []
     resolved_indices = []
     remaining = []
+    pending_gemini_items = []
     buffered_by_date_key = {}
 
     effective_key = (os.environ.get("GEMINI_API_KEY") if api_key is None else api_key) or ""
     effective_key = effective_key.strip()
 
-    for idx, r in enumerate(review_rows):
-        if len(r) < 2:
-            continue
-        date_str = normalize_sheet_date(r[0]) or now_ist.strftime("%Y-%m-%d")
-        title = html.unescape(str(r[1]).strip())
-        link = str(r[2]).strip() if len(r) >= 3 else ""
-        reason = str(r[3]).strip() if len(r) >= 4 else ""
-        status = str(r[4]).strip() if len(r) >= 5 else "Pending"
-        if not title or status.lower() != "pending":
-            continue
-        if reason.lower().startswith("index rebalance"):
-            remaining.append({"index": idx, "title": title, "reason": reason})
-            continue
-
-        parsed_list = parse_headline(title, tier, by_name, by_sym)
-        gemini_note = ""
-        if not parsed_list:
-            if effective_key:
-                prefilter = gemini_prefilter_reason(
-                    title, date_str=date_str, date_ok=True, raw_pub="", now_ist=now_ist
-                )
-                if prefilter:
-                    if prefilter == "stale_or_bad_pubdate":
-                        skipped_stale += 1
-                    else:
-                        skipped_non_nse += 1
-                    gemini_note = f"Gemini skipped ({prefilter})"
-                elif circuit_open:
-                    skipped_circuit_open += 1
-                    gemini_note = "Gemini skipped (circuit_breaker_open)"
-                elif gemini_used < max_gemini_calls:
-                    if gemini_used > 0 and pace > 0:
-                        sleep_fn(pace)
-                    gemini_used += 1
-                    gem_parsed, gem_reason = extract_call_with_gemini(
-                        title, tier, by_name, by_sym, api_key=effective_key
-                    )
-                    if gem_parsed:
-                        parsed_list = [gem_parsed]
-                    else:
-                        gemini_note = gem_reason
-                        if _is_circuit_breaker_error(gem_reason):
-                            circuit_open = True
-                            print("Gemini circuit-breaker OPEN (HTTP 429): skipping remaining Gemini fallback calls for this run.")
-                else:
-                    gemini_note = "gemini_budget_reached"
-            else:
-                gemini_note = "gemini_skipped_no_key"
-
-        if not parsed_list:
-            combined_reason = reason or diagnose_unmatched_headline(title, by_name, by_sym)
-            if gemini_note and gemini_note != "gemini_skipped_no_key":
-                combined_reason = f"{combined_reason} | {gemini_note}"
-            remaining.append({"index": idx, "title": title, "reason": combined_reason})
-            continue
-
+    def _promote_parsed_list(idx: int, date_str: str, link: str, parsed_list: list):
         link_key = link.lower().strip()
         row_promoted = False
         for parsed in parsed_list:
@@ -2030,6 +2156,97 @@ def reprocess_review_rows(
 
         if row_promoted:
             resolved_indices.append(idx)
+
+    for idx, r in enumerate(review_rows):
+        if len(r) < 2:
+            continue
+        date_str = normalize_sheet_date(r[0]) or now_ist.strftime("%Y-%m-%d")
+        title = html.unescape(str(r[1]).strip())
+        link = str(r[2]).strip() if len(r) >= 3 else ""
+        reason = str(r[3]).strip() if len(r) >= 4 else ""
+        status = str(r[4]).strip() if len(r) >= 5 else "Pending"
+        if not title or status.lower() != "pending":
+            continue
+        if reason.lower().startswith("index rebalance"):
+            remaining.append({"index": idx, "title": title, "reason": reason})
+            continue
+
+        parsed_list = parse_headline(title, tier, by_name, by_sym)
+        if parsed_list:
+            _promote_parsed_list(idx, date_str, link, parsed_list)
+            continue
+
+        if effective_key:
+            prefilter = gemini_prefilter_reason(
+                title, date_str=date_str, date_ok=True, raw_pub="", now_ist=now_ist
+            )
+            if prefilter:
+                if prefilter == "stale_or_bad_pubdate":
+                    skipped_stale += 1
+                else:
+                    skipped_non_nse += 1
+                combined_reason = reason or diagnose_unmatched_headline(title, by_name, by_sym)
+                remaining.append({"index": idx, "title": title, "reason": f"{combined_reason} | Gemini skipped ({prefilter})"})
+            else:
+                pending_gemini_items.append({
+                    "id": idx,
+                    "index": idx,
+                    "date_str": date_str,
+                    "title": title,
+                    "link": link,
+                    "tier": tier,
+                    "reason": reason or diagnose_unmatched_headline(title, by_name, by_sym),
+                })
+        else:
+            combined_reason = reason or diagnose_unmatched_headline(title, by_name, by_sym)
+            remaining.append({"index": idx, "title": title, "reason": combined_reason})
+
+    for start in range(0, len(pending_gemini_items), eff_batch_size):
+        batch = pending_gemini_items[start : start + eff_batch_size]
+        if circuit_open:
+            skipped_circuit_open += len(batch)
+            for item in batch:
+                remaining.append({
+                    "index": item["index"],
+                    "title": item["title"],
+                    "reason": f"{item['reason']} | Gemini skipped (circuit_breaker_open)",
+                })
+            continue
+        if gemini_used >= max_gemini_calls:
+            for item in batch:
+                remaining.append({
+                    "index": item["index"],
+                    "title": item["title"],
+                    "reason": f"{item['reason']} | gemini_budget_reached",
+                })
+            continue
+        if gemini_used > 0 and pace > 0:
+            sleep_fn(pace)
+        gemini_used += 1
+        batch_results, batch_error = extract_calls_batch_with_gemini(
+            batch,
+            by_name,
+            by_sym,
+            api_key=effective_key,
+            sleep_fn=sleep_fn,
+        )
+        if _is_circuit_breaker_error(batch_error):
+            circuit_open = True
+            print("Gemini circuit-breaker OPEN (HTTP 429): skipping remaining Gemini fallback calls for this run.")
+        for item in batch:
+            gem_parsed, gem_reason = batch_results.get(
+                item["id"], (None, batch_error or "Gemini: missing item id in batch response")
+            )
+            if gem_parsed:
+                _promote_parsed_list(item["index"], item["date_str"], item["link"], [gem_parsed])
+            else:
+                combined_reason = item["reason"]
+                if gem_reason and gem_reason != "gemini_skipped_no_key":
+                    combined_reason = f"{combined_reason} | {gem_reason}"
+                remaining.append({"index": item["index"], "title": item["title"], "reason": combined_reason})
+
+    resolved_indices.sort()
+    remaining.sort(key=lambda item: item["index"])
 
     if promoted:
         apply_revision_tracking(promoted, target_history, by_name, by_sym)
@@ -2212,6 +2429,7 @@ def main(argv=None):
     gemini_api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
     raw_gemini_max = (os.environ.get("GEMINI_MAX_CALLS_PER_RUN") or "").strip()
     gemini_max_calls = int(raw_gemini_max) if raw_gemini_max.isdigit() else MAX_GEMINI_FALLBACK_PER_RUN
+    gemini_batch_size = _env_pos_int("GEMINI_BATCH_SIZE", DEFAULT_GEMINI_BATCH_SIZE)
     gemini_calls_used = 0
     gemini_promoted = 0
     gemini_skipped_stale = 0
@@ -2221,6 +2439,79 @@ def main(argv=None):
     gemini_pace_seconds = _env_nonneg_float("GEMINI_MIN_CALL_INTERVAL_SECONDS", GEMINI_MIN_CALL_INTERVAL_SECONDS)
     close_price_cache = {}
     buffered_by_date_key = {}  # dk -> index in new_calls
+    pending_gemini_items = []
+    queued_gemini_headlines = set()
+
+    def _append_review_row(date_str: str, title: str, link: str, gemini_reason: str = "", base_reason: str = ""):
+        hk = title.lower().strip()
+        if hk in review_headlines:
+            return
+        review_headlines.add(hk)
+        reason = base_reason or diagnose_unmatched_headline(title, by_name, by_sym)
+        if gemini_reason and gemini_reason != "gemini_skipped_no_key":
+            reason = f"{reason} | {gemini_reason}"
+        new_reviews.append([date_str, title, link, reason, "Pending"])
+
+    def _buffer_parsed_calls(parsed_list: list, date_str: str, link: str) -> bool:
+        link_key = link.lower().strip()
+        added_or_updated = False
+        for parsed in parsed_list:
+            id_key = canonical_entity_key(parsed["symbol"], parsed["stock"], by_name, by_sym)
+            bk = canonical_brokerage_key(parsed["brokerage"])
+            rk = normalize_rating_key(parsed["raw_rating"])
+            tk = normalize_target_key(parsed["target"])
+            dk = f"{date_str}|{id_key}|{bk}"
+            ck = f"{id_key}|{bk}|{rk}|{tk}"
+
+            row = build_calls_log_row(date_str, parsed, link)
+
+            if dk in buffered_by_date_key:
+                buf_idx = buffered_by_date_key[dk]
+                if _is_richer_call(row, new_calls[buf_idx]):
+                    new_calls[buf_idx] = row
+                    snapshot[buf_idx] = row
+                    if tk:
+                        call_keys.add(ck)
+                    added_or_updated = True
+                continue
+
+            if dk in date_keys:
+                continue
+            if link_key and link_key in existing_links:
+                continue
+            if tk:
+                if ck in call_keys:
+                    continue
+            else:
+                prior_dates = blank_target_dates.get((id_key, bk, rk), [])
+                is_recent_dup = False
+                try:
+                    cur_dt = datetime.strptime(date_str, "%Y-%m-%d").date()
+                    for pd in prior_dates:
+                        try:
+                            if abs((cur_dt - datetime.strptime(pd, "%Y-%m-%d").date()).days) <= BLANK_TARGET_DEDUP_DAYS:
+                                is_recent_dup = True
+                                break
+                        except ValueError:
+                            continue
+                except ValueError:
+                    pass
+                if is_recent_dup:
+                    continue
+
+            date_keys.add(dk)
+            if link_key:
+                existing_links.add(link_key)
+            if tk:
+                call_keys.add(ck)
+            else:
+                blank_target_dates.setdefault((id_key, bk, rk), []).append(date_str)
+
+            buffered_by_date_key[dk] = len(new_calls)
+            new_calls.append(row)
+            snapshot.append(row)
+            added_or_updated = True
+        return added_or_updated
 
     for source_name, tier, url in FEEDS:
         try:
@@ -2255,7 +2546,6 @@ def main(argv=None):
                             new_noise.append([date_str, stock_guess, channel_name, sentiment, title, link])
                         continue
 
-                    gemini_reason = ""
                     if gemini_api_key:
                         prefilter = gemini_prefilter_reason(
                             title,
@@ -2269,94 +2559,83 @@ def main(argv=None):
                                 gemini_skipped_stale += 1
                             else:
                                 gemini_skipped_non_nse += 1
-                            gemini_reason = f"Gemini skipped ({prefilter})"
-                        elif gemini_circuit_open:
-                            gemini_skipped_circuit_open += 1
-                            gemini_reason = "Gemini skipped (circuit_breaker_open)"
-                        elif gemini_calls_used < gemini_max_calls:
-                            if gemini_calls_used > 0 and gemini_pace_seconds > 0:
-                                time.sleep(gemini_pace_seconds)
-                            gemini_calls_used += 1
-                            gem_parsed, gemini_reason = extract_call_with_gemini(
-                                title, tier, by_name, by_sym, api_key=gemini_api_key
-                            )
-                            if gem_parsed:
-                                parsed_list = [gem_parsed]
-                                gemini_promoted += 1
-                            elif _is_circuit_breaker_error(gemini_reason):
-                                gemini_circuit_open = True
-                                print("Gemini circuit-breaker OPEN (HTTP 429): skipping remaining Gemini fallback calls for this run.")
+                            _append_review_row(date_str, title, link, f"Gemini skipped ({prefilter})")
+                            continue
 
-                    if not parsed_list:
                         hk = title.lower().strip()
-                        if hk not in review_headlines:
-                            review_headlines.add(hk)
-                            reason = diagnose_unmatched_headline(title, by_name, by_sym)
-                            if gemini_reason and gemini_reason != "gemini_skipped_no_key":
-                                reason = f"{reason} | {gemini_reason}"
-                            new_reviews.append([date_str, title, link, reason, "Pending"])
+                        if hk not in queued_gemini_headlines:
+                            queued_gemini_headlines.add(hk)
+                            pending_gemini_items.append({
+                                "id": len(pending_gemini_items),
+                                "date_str": date_str,
+                                "title": title,
+                                "link": link,
+                                "tier": tier,
+                                "reason": diagnose_unmatched_headline(title, by_name, by_sym),
+                            })
                         continue
 
-                link_key = link.lower().strip()
-                for parsed in parsed_list:
-                    id_key = canonical_entity_key(parsed["symbol"], parsed["stock"], by_name, by_sym)
-                    bk = canonical_brokerage_key(parsed["brokerage"])
-                    rk = normalize_rating_key(parsed["raw_rating"])
-                    tk = normalize_target_key(parsed["target"])
-                    dk = f"{date_str}|{id_key}|{bk}"
-                    ck = f"{id_key}|{bk}|{rk}|{tk}"
+                    _append_review_row(date_str, title, link)
+                    continue
 
-                    row = build_calls_log_row(date_str, parsed, link)
-
-                    if dk in buffered_by_date_key:
-                        buf_idx = buffered_by_date_key[dk]
-                        if _is_richer_call(row, new_calls[buf_idx]):
-                            new_calls[buf_idx] = row
-                            snapshot[buf_idx] = row
-                            if tk:
-                                call_keys.add(ck)
-                        continue
-
-                    if dk in date_keys:
-                        continue
-                    if link_key and link_key in existing_links:
-                        continue
-                    if tk:
-                        if ck in call_keys:
-                            continue
-                    else:
-                        prior_dates = blank_target_dates.get((id_key, bk, rk), [])
-                        is_recent_dup = False
-                        try:
-                            cur_dt = datetime.strptime(date_str, "%Y-%m-%d").date()
-                            for pd in prior_dates:
-                                try:
-                                    if abs((cur_dt - datetime.strptime(pd, "%Y-%m-%d").date()).days) <= BLANK_TARGET_DEDUP_DAYS:
-                                        is_recent_dup = True
-                                        break
-                                except ValueError:
-                                    continue
-                        except ValueError:
-                            pass
-                        if is_recent_dup:
-                            continue
-
-                    date_keys.add(dk)
-                    if link_key:
-                        existing_links.add(link_key)
-                    if tk:
-                        call_keys.add(ck)
-                    else:
-                        blank_target_dates.setdefault((id_key, bk, rk), []).append(date_str)
-
-                    buffered_by_date_key[dk] = len(new_calls)
-                    new_calls.append(row)
-                    snapshot.append(row)
+                _buffer_parsed_calls(parsed_list, date_str, link)
         except Exception as exc:
             feeds_failed += 1
             msg = f"{source_name}: {exc}"
             feed_errors.append(msg)
             print(f"Feed warning ({msg})")
+
+    if feeds_succeeded > 0 and gemini_api_key and pending_gemini_items:
+        for start in range(0, len(pending_gemini_items), gemini_batch_size):
+            batch = pending_gemini_items[start : start + gemini_batch_size]
+            if gemini_circuit_open:
+                gemini_skipped_circuit_open += len(batch)
+                for item in batch:
+                    _append_review_row(
+                        item["date_str"],
+                        item["title"],
+                        item["link"],
+                        "Gemini skipped (circuit_breaker_open)",
+                        base_reason=item["reason"],
+                    )
+                continue
+            if gemini_calls_used >= gemini_max_calls:
+                for item in batch:
+                    _append_review_row(
+                        item["date_str"],
+                        item["title"],
+                        item["link"],
+                        "gemini_budget_reached",
+                        base_reason=item["reason"],
+                    )
+                continue
+            if gemini_calls_used > 0 and gemini_pace_seconds > 0:
+                time.sleep(gemini_pace_seconds)
+            gemini_calls_used += 1
+            batch_results, batch_error = extract_calls_batch_with_gemini(
+                batch,
+                by_name,
+                by_sym,
+                api_key=gemini_api_key,
+            )
+            if _is_circuit_breaker_error(batch_error):
+                gemini_circuit_open = True
+                print("Gemini circuit-breaker OPEN (HTTP 429): skipping remaining Gemini fallback calls for this run.")
+            for item in batch:
+                gem_parsed, gem_reason = batch_results.get(
+                    item["id"], (None, batch_error or "Gemini: missing item id in batch response")
+                )
+                if gem_parsed:
+                    if _buffer_parsed_calls([gem_parsed], item["date_str"], item["link"]):
+                        gemini_promoted += 1
+                else:
+                    _append_review_row(
+                        item["date_str"],
+                        item["title"],
+                        item["link"],
+                        gem_reason,
+                        base_reason=item["reason"],
+                    )
 
     print(
         f"Feed summary: {feeds_succeeded}/{len(FEEDS)} succeeded, {feeds_failed} failed, "

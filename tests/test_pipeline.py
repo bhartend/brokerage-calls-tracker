@@ -521,12 +521,17 @@ class TestHeadersAndGeminiPrefilter(unittest.TestCase):
             [today_str, "XYZ Ltd - Notice of the AGM and RPT filing", "https://ex/rpt", "Missing brokerage", "Pending"],
             [today_str, "Domestic desk bullish on mysterious Indian stock", "https://ex/ok", "Missing brokerage", "Pending"],
         ]
-        with mock.patch.object(mod, "extract_call_with_gemini", return_value=(None, "Gemini: confidence=low")) as gem_mock:
+        with mock.patch.object(
+            mod,
+            "extract_calls_batch_with_gemini",
+            side_effect=lambda items, *a, **kw: ({it["id"]: (None, "Gemini: confidence=low") for it in items}, ""),
+        ) as gem_mock:
             result = mod.reprocess_review_rows(
                 review_rows, self.by_name, self.by_sym, existing_calls=[], api_key="fake-key"
             )
         self.assertEqual(gem_mock.call_count, 1)
-        self.assertEqual(gem_mock.call_args[0][0], "Domestic desk bullish on mysterious Indian stock")
+        self.assertEqual(len(gem_mock.call_args[0][0]), 1)
+        self.assertEqual(gem_mock.call_args[0][0][0]["title"], "Domestic desk bullish on mysterious Indian stock")
         self.assertEqual(result["gemini_used"], 1)
         self.assertEqual(result["skipped_stale"], 1)
         self.assertEqual(result["skipped_non_nse"], 2)
@@ -566,7 +571,11 @@ class TestHeadersAndGeminiPrefilter(unittest.TestCase):
                     mock.patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}, clear=False),
                     mock.patch.object(mod, "_open_sheets", return_value=(fake_sh, ws_c, ws_r, ws_n, ws_u)),
                     mock.patch.object(mod.requests, "get", side_effect=_fake_get),
-                    mock.patch.object(mod, "extract_call_with_gemini", return_value=(None, "Gemini: confidence=low")) as gem_mock,
+                    mock.patch.object(
+                        mod,
+                        "extract_calls_batch_with_gemini",
+                        side_effect=lambda items, *a, **kw: ({it["id"]: (None, "Gemini: confidence=low") for it in items}, ""),
+                    ) as gem_mock,
                     contextlib.redirect_stdout(buf),
                 ):
                     mod.main([])
@@ -581,9 +590,10 @@ class TestHeadersAndGeminiPrefilter(unittest.TestCase):
         self.assertEqual(ws_c.rows[0][:15], BASE_CALLS_HEADER)
         self.assertEqual(ws_c.rows[0][15:20], mod.CALLS_LOG_EXTRA_HEADERS)
 
-        # Only the 1 eligible recent Indian headline hit Gemini
+        # Only the 1 eligible recent Indian headline hit Gemini (as a batch of 1)
         self.assertEqual(gem_mock.call_count, 1)
-        self.assertEqual(gem_mock.call_args[0][0], "Street desk sees upside on Indian midcap")
+        self.assertEqual(len(gem_mock.call_args[0][0]), 1)
+        self.assertEqual(gem_mock.call_args[0][0][0]["title"], "Street desk sees upside on Indian midcap")
         self.assertEqual(snap["gemini_calls_used"], 1)
         self.assertEqual(snap["gemini_promoted"], 0)
         self.assertEqual(snap["gemini_skipped_stale"], 1)
@@ -781,6 +791,7 @@ class TestGeminiCircuitBreakerAndPacing(unittest.TestCase):
                 self.by_sym,
                 existing_calls=[],
                 api_key=secret_key,
+                batch_size=1,
                 pacing_seconds=0.5,
                 sleep_fn=sleeps.append,
             )
@@ -830,7 +841,11 @@ class TestGeminiCircuitBreakerAndPacing(unittest.TestCase):
                 with (
                     mock.patch.dict(
                         os.environ,
-                        {"GEMINI_API_KEY": secret_key, "GEMINI_MIN_CALL_INTERVAL_SECONDS": "0"},
+                        {
+                            "GEMINI_API_KEY": secret_key,
+                            "GEMINI_MIN_CALL_INTERVAL_SECONDS": "0",
+                            "GEMINI_BATCH_SIZE": "1",
+                        },
                         clear=False,
                     ),
                     mock.patch.object(mod, "_open_sheets", return_value=(fake_sh, ws_c, ws_r, ws_n, ws_u)),
@@ -899,17 +914,346 @@ class TestGeminiCircuitBreakerAndPacing(unittest.TestCase):
             for i in range(1, 4)
         ]
         sleeps = []
-        with mock.patch.object(mod, "extract_call_with_gemini", return_value=(None, "Gemini: confidence=low")):
+        with mock.patch.object(
+            mod,
+            "extract_calls_batch_with_gemini",
+            side_effect=lambda items, *a, **kw: ({it["id"]: (None, "Gemini: confidence=low") for it in items}, ""),
+        ):
             mod.reprocess_review_rows(
                 review_rows,
                 self.by_name,
                 self.by_sym,
                 existing_calls=[],
                 api_key="test-key",
+                batch_size=1,
                 pacing_seconds=0.75,
                 sleep_fn=sleeps.append,
             )
-        self.assertEqual(sleeps, [0.75, 0.75])  # Only between calls (3 calls -> 2 sleeps)
+        self.assertEqual(sleeps, [0.75, 0.75])  # Only between batch calls (3 calls -> 2 sleeps)
+
+
+class TestGeminiBatchExtraction(unittest.TestCase):
+    def setUp(self):
+        self.universe_rows = make_universe_rows()
+        self.by_name, self.by_sym = mod.load_universe(FakeWS(self.universe_rows))
+
+    @staticmethod
+    def _make_ok_resp(payload):
+        return types.SimpleNamespace(
+            status_code=200,
+            raise_for_status=lambda: None,
+            json=lambda: {"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]},
+        )
+
+    @staticmethod
+    def _make_err_resp(status_code, payload, headers=None):
+        class FakeHTTPError(Exception):
+            def __init__(self, response):
+                super().__init__(f"HTTP {status_code}")
+                self.response = response
+
+        def _raise():
+            raise FakeHTTPError(resp)
+
+        resp = types.SimpleNamespace(
+            status_code=status_code,
+            headers=headers or {},
+            json=lambda: payload,
+            text=json.dumps(payload),
+            raise_for_status=_raise,
+        )
+        return resp
+
+    @staticmethod
+    def _good_item(item_id, stock="HDFC Bank", symbol="HDFCBANK", brokerage="MOFSL", target=2150.0, confidence="high"):
+        return {
+            "id": item_id,
+            "stock": stock,
+            "nse_symbol": symbol,
+            "brokerage": brokerage,
+            "raw_rating": "Buy",
+            "call_type": "Target Change",
+            "target_price_inr": target,
+            "catalyst_type": "Earnings",
+            "horizon_fit": "Invest",
+            "confidence": confidence,
+        }
+
+    def test_batch_size_default_and_invalid_env_fallback(self):
+        self.assertEqual(mod.DEFAULT_GEMINI_BATCH_SIZE, 12)
+        for bad in ("", "0", "-4", "abc"):
+            with mock.patch.dict(os.environ, {"GEMINI_BATCH_SIZE": bad}, clear=False):
+                self.assertEqual(mod._env_pos_int("GEMINI_BATCH_SIZE", mod.DEFAULT_GEMINI_BATCH_SIZE), 12)
+        with mock.patch.dict(os.environ, {"GEMINI_BATCH_SIZE": "15"}, clear=False):
+            self.assertEqual(mod._env_pos_int("GEMINI_BATCH_SIZE", mod.DEFAULT_GEMINI_BATCH_SIZE), 15)
+
+        today_str = datetime.now(mod.IST).strftime("%Y-%m-%d")
+        review_rows = [
+            [today_str, f"Unmatched Indian brokerage headline #{i}", f"https://ex/{i}", "Missing rating", "Pending"]
+            for i in range(26)
+        ]
+        batch_sizes_seen = []
+        sleeps = []
+
+        def _fake_batch(items, *a, **kw):
+            batch_sizes_seen.append(len(items))
+            return {it["id"]: (None, "Gemini: confidence=low") for it in items}, ""
+
+        with (
+            mock.patch.dict(os.environ, {"GEMINI_BATCH_SIZE": ""}, clear=False),
+            mock.patch.object(mod, "extract_calls_batch_with_gemini", side_effect=_fake_batch),
+        ):
+            result = mod.reprocess_review_rows(
+                review_rows,
+                self.by_name,
+                self.by_sym,
+                existing_calls=[],
+                api_key="test-key",
+                pacing_seconds=0.5,
+                sleep_fn=sleeps.append,
+            )
+
+        self.assertEqual(batch_sizes_seen, [12, 12, 2])
+        self.assertEqual(result["gemini_used"], 3)
+        self.assertEqual(sleeps, [0.5, 0.5])
+
+    def test_batch_skipped_safely_when_key_unset(self):
+        items = [{"id": 0, "title": "Desk note A", "tier": "T2"}]
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GEMINI_API_KEY", None)
+            with mock.patch.object(mod.requests, "post", side_effect=AssertionError("HTTP must not be called")):
+                results, err = mod.extract_calls_batch_with_gemini(items, self.by_name, self.by_sym)
+        self.assertEqual(err, "gemini_skipped_no_key")
+        self.assertEqual(results, {0: (None, "gemini_skipped_no_key")})
+
+    def test_json_array_parsing_by_id_handles_out_of_order_string_unknown_bool_and_duplicates(self):
+        items = [
+            {"id": 10, "title": "Headline 10 HDFC Bank", "tier": "T2"},
+            {"id": 20, "title": "Headline 20 Infosys", "tier": "T2"},
+            {"id": 30, "title": "Headline 30 TCS", "tier": "T2"},
+            {"id": 40, "title": "Headline 40 ICICI Bank", "tier": "T2"},
+        ]
+        # Out-of-order response with string numeric ID, unknown extra ID, duplicate ID, and boolean ID
+        payload = [
+            self._good_item("20", stock="Infosys", symbol="INFY", brokerage="Citi", target=1950.0),
+            self._good_item(999, stock="TCS", symbol="TCS", brokerage="Citi", target=4200.0),
+            self._good_item(10, stock="HDFC Bank", symbol="HDFCBANK", brokerage="MOFSL", target=2150.0),
+            self._good_item(30, stock="TCS", symbol="TCS", brokerage="Citi", target=4100.0),
+            self._good_item(30, stock="TCS", symbol="TCS", brokerage="Citi", target=4300.0),
+            self._good_item(True, stock="ICICI Bank", symbol="ICICIBANK", brokerage="Citi", target=1500.0),
+        ]
+        with mock.patch.object(mod.requests, "post", return_value=self._make_ok_resp(payload)) as post_mock:
+            results, err = mod.extract_calls_batch_with_gemini(
+                items, self.by_name, self.by_sym, api_key="batch-secret-key"
+            )
+
+        self.assertEqual(err, "")
+        self.assertEqual(post_mock.call_count, 1)
+        url = post_mock.call_args[0][0]
+        kwargs = post_mock.call_args[1]
+        self.assertEqual(kwargs["headers"]["x-goog-api-key"], "batch-secret-key")
+        self.assertNotIn("batch-secret-key", url)
+        self.assertEqual(kwargs["json"]["generationConfig"]["responseSchema"]["type"], "ARRAY")
+
+        self.assertEqual(results[10][0]["symbol"], "HDFCBANK")
+        self.assertEqual(results[10][0]["brokerage"], "Motilal Oswal")
+        self.assertEqual(results[10][0]["extraction_source"], "gemini_fallback")
+        self.assertEqual(results[20][0]["symbol"], "INFY")
+        self.assertEqual(results[20][0]["target"], 1950.0)
+        self.assertIsNone(results[30][0])
+        self.assertIn("duplicate", results[30][1])
+        self.assertIsNone(results[40][0])
+        self.assertIn("missing item id", results[40][1])
+        self.assertNotIn(999, results)
+
+    def test_partial_batch_fallback_preserves_valid_and_regex_calls(self):
+        today_str = datetime.now(mod.IST).strftime("%Y-%m-%d")
+        review_rows = [
+            [today_str, "Goldman Sachs maintains Buy on TCS, target Rs 4,500", "https://ex/regex", "Unmatched", "Pending"],
+            [today_str, "Desk bullish on HDFC Bank; TP 2150", "https://ex/good", "Missing brokerage", "Pending"],
+            [today_str, "Street lukewarm on Infosys", "https://ex/med", "Missing brokerage", "Pending"],
+            [today_str, "Desk likes FakeCorp; TP 900", "https://ex/fake", "Missing brokerage", "Pending"],
+            [today_str, "Headline omitted by Gemini", "https://ex/omit", "Missing brokerage", "Pending"],
+        ]
+        # Only IDs 1, 2, 3 returned; ID 4 omitted
+        payload = [
+            self._good_item(1, stock="HDFC Bank", symbol="HDFCBANK", brokerage="MOFSL", target=2150.0, confidence="high"),
+            self._good_item(2, stock="Infosys", symbol="INFY", brokerage="Citi", target=1800.0, confidence="medium"),
+            self._good_item(3, stock="FakeCorp", symbol="FAKECO", brokerage="Citi", target=900.0, confidence="high"),
+        ]
+        with mock.patch.object(mod.requests, "post", return_value=self._make_ok_resp(payload)) as post_mock:
+            result = mod.reprocess_review_rows(
+                review_rows,
+                self.by_name,
+                self.by_sym,
+                existing_calls=[],
+                api_key="test-key",
+                batch_size=12,
+                pacing_seconds=0,
+            )
+
+        self.assertEqual(post_mock.call_count, 1)
+        self.assertEqual(result["gemini_used"], 1)
+        promoted_syms = sorted(r[2] for r in result["promoted"])
+        self.assertEqual(promoted_syms, ["HDFCBANK", "TCS"])
+        sources = {r[2]: r[19] for r in result["promoted"]}
+        self.assertEqual(sources["TCS"], "regex")
+        self.assertEqual(sources["HDFCBANK"], "gemini_fallback")
+        self.assertEqual(result["resolved_indices"], [0, 1])
+
+        rem_by_idx = {item["index"]: item["reason"] for item in result["remaining"]}
+        self.assertEqual(sorted(rem_by_idx.keys()), [2, 3, 4])
+        self.assertIn("medium", rem_by_idx[2])
+        self.assertIn("FAKECO", rem_by_idx[3])
+        self.assertIn("missing item id", rem_by_idx[4])
+
+    def test_batch_non_array_json_and_http_500_preserve_regex_calls(self):
+        today_str = datetime.now(mod.IST).strftime("%Y-%m-%d")
+        review_rows = [
+            [today_str, "Goldman Sachs maintains Buy on TCS, target Rs 4,500", "https://ex/regex", "Unmatched", "Pending"],
+            [today_str, "Desk note A on midcap", "https://ex/a", "Missing rating", "Pending"],
+            [today_str, "Desk note B on midcap", "https://ex/b", "Missing rating", "Pending"],
+        ]
+        # Non-array JSON object for batch 1, HTTP 500 for batch 2
+        resp_obj = self._make_ok_resp({"unexpected": "object"})
+        resp_500 = self._make_err_resp(500, {"error": {"status": "INTERNAL", "message": "boom"}})
+        with mock.patch.object(mod.requests, "post", side_effect=[resp_obj, resp_500]) as post_mock:
+            result = mod.reprocess_review_rows(
+                review_rows,
+                self.by_name,
+                self.by_sym,
+                existing_calls=[],
+                api_key="test-key",
+                batch_size=1,
+                pacing_seconds=0,
+            )
+
+        self.assertEqual(post_mock.call_count, 2)
+        self.assertFalse(result["circuit_open"])
+        self.assertEqual(len(result["promoted"]), 1)
+        self.assertEqual(result["promoted"][0][2], "TCS")
+        self.assertEqual(result["promoted"][0][19], "regex")
+        rem_by_idx = {item["index"]: item["reason"] for item in result["remaining"]}
+        self.assertIn("non-array batch JSON response", rem_by_idx[1])
+        self.assertIn("HTTPError 500", rem_by_idx[2])
+
+    def test_batched_main_429_circuit_breaker_preserves_regex_and_prior_batch_and_prefilters_rpts(self):
+        secret_key = "AIzaSyFakeBatchBreakerSecret55556666"
+        today_rfc = datetime.now(mod.IST).strftime("%a, %d %b %Y 04:00:00 +0530")
+        # 1 regex-matched, 1 RPT filing (filtered), 1 RPT with Buy cue (kept), 1 dup headline (deduped), + 4 more eligible = 6 eligible -> 3 batches of 2
+        rss_xml = f"""<?xml version="1.0"?><rss><channel>
+          <item><title>Goldman Sachs maintains Buy on TCS, target Rs 4,500</title><link>https://ex/tcs</link><pubDate>{today_rfc}</pubDate></item>
+          <item><title>ABC Ltd - Approval of ₹500 cr RPTs and AGM notice</title><link>https://ex/rpt-skip</link><pubDate>{today_rfc}</pubDate></item>
+          <item><title>Street desk sees HDFC Bank Buy post RPT clarity, TP 2150</title><link>https://ex/b1-a</link><pubDate>{today_rfc}</pubDate></item>
+          <item><title>Desk note 1 on Indian midcap</title><link>https://ex/b1-b</link><pubDate>{today_rfc}</pubDate></item>
+          <item><title>Desk note 1 on Indian midcap</title><link>https://ex/b1-b-dup</link><pubDate>{today_rfc}</pubDate></item>
+          <item><title>Desk note 2 on Indian midcap</title><link>https://ex/b2-a</link><pubDate>{today_rfc}</pubDate></item>
+          <item><title>Desk note 3 on Indian midcap</title><link>https://ex/b2-b</link><pubDate>{today_rfc}</pubDate></item>
+          <item><title>Desk note 4 on Indian midcap</title><link>https://ex/b3-a</link><pubDate>{today_rfc}</pubDate></item>
+          <item><title>Desk note 5 on Indian midcap</title><link>https://ex/b3-b</link><pubDate>{today_rfc}</pubDate></item>
+        </channel></rss>"""
+
+        ws_u = FakeWS(self.universe_rows)
+        ws_c = FakeWS([list(BASE_CALLS_HEADER)])
+        ws_r = FakeWS([["Date", "Headline", "Link", "Reason", "Status"]])
+        ws_n = FakeWS([["Date", "Stock", "Channel", "Sentiment", "Headline", "Link"]])
+        fake_sh = FakeSH({"Calls_Log": ws_c, "Review_Queue": ws_r, "Noise_Meter": ws_n, "Universe_Map": ws_u})
+
+        def _fake_get(url, *a, **kw):
+            if "nseindia" in url or "yahoo" in url:
+                raise RuntimeError("skip external")
+            body = rss_xml if "economictimes" in url else "<rss><channel></channel></rss>"
+            return types.SimpleNamespace(content=body.encode("utf-8"), raise_for_status=lambda: None)
+
+        batch1_resp = self._make_ok_resp([
+            self._good_item(0, stock="HDFC Bank", symbol="HDFCBANK", brokerage="MOFSL", target=2150.0, confidence="high"),
+            self._good_item(1, stock="Infosys", symbol="INFY", brokerage="Citi", target=1800.0, confidence="low"),
+        ])
+        batch2_429 = self._make_err_resp(
+            429,
+            {"error": {"status": "RESOURCE_EXHAUSTED", "message": f"Quota exhausted for {secret_key}"}},
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            orig_cwd = os.getcwd()
+            os.chdir(td)
+            buf = io.StringIO()
+            try:
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {
+                            "GEMINI_API_KEY": secret_key,
+                            "GEMINI_MIN_CALL_INTERVAL_SECONDS": "0",
+                            "GEMINI_BATCH_SIZE": "2",
+                        },
+                        clear=False,
+                    ),
+                    mock.patch.object(mod, "_open_sheets", return_value=(fake_sh, ws_c, ws_r, ws_n, ws_u)),
+                    mock.patch.object(mod.requests, "get", side_effect=_fake_get),
+                    mock.patch.object(mod.requests, "post", side_effect=[batch1_resp, batch2_429]) as post_mock,
+                    contextlib.redirect_stdout(buf),
+                ):
+                    mod.main([])
+                snap = json.loads(Path("data/latest_calls_snapshot.json").read_text(encoding="utf-8"))
+            finally:
+                os.chdir(orig_cwd)
+
+        # Batch 1 succeeded, Batch 2 hit 429, Batch 3 (2 items) skipped by circuit-breaker
+        self.assertEqual(post_mock.call_count, 2)
+        self.assertTrue(snap["gemini_circuit_open"])
+        self.assertEqual(snap["gemini_calls_used"], 2)
+        self.assertEqual(snap["gemini_promoted"], 1)
+        self.assertEqual(snap["gemini_skipped_non_nse"], 1)
+        self.assertEqual(snap["gemini_skipped_circuit_open"], 2)
+
+        # Both regex TCS call AND batch-1 Gemini HDFCBANK call preserved
+        saved_syms = sorted(r[2] for r in snap["new_calls"])
+        self.assertEqual(saved_syms, ["HDFCBANK", "TCS"])
+        saved_sources = {r[2]: r[19] for r in snap["new_calls"]}
+        self.assertEqual(saved_sources["TCS"], "regex")
+        self.assertEqual(saved_sources["HDFCBANK"], "gemini_fallback")
+
+        # RPT headline without call cue never reached Gemini prompt; duplicate headline sent only once
+        sent_prompts = [call[1]["json"]["contents"][0]["parts"][0]["text"] for call in post_mock.call_args_list]
+        for p in sent_prompts:
+            self.assertNotIn("Approval of ₹500 cr RPTs", p)
+        self.assertEqual(sum(p.count("Desk note 1 on Indian midcap") for p in sent_prompts), 1)
+        self.assertIn("post RPT clarity", sent_prompts[0])
+
+        # Sanitized logs, no secret leak
+        out = buf.getvalue()
+        self.assertEqual(out.count("Gemini HTTP 429"), 1)
+        self.assertEqual(out.count("circuit-breaker OPEN"), 1)
+        self.assertNotIn(secret_key, out)
+        for row in ws_r.rows[1:]:
+            self.assertNotIn(secret_key, " ".join(str(c) for c in row))
+
+    def test_batch_transient_503_retries_with_capped_backoff(self):
+        sleeps = []
+        resp_503 = self._make_err_resp(
+            503,
+            {"error": {"status": "UNAVAILABLE", "message": "Overloaded"}},
+            headers={"Retry-After": "120"},
+        )
+        resp_ok = self._make_ok_resp([
+            self._good_item(0, stock="HDFC Bank", symbol="HDFCBANK", brokerage="MOFSL", target=2150.0, confidence="high"),
+        ])
+        with mock.patch.object(mod.requests, "post", side_effect=[resp_503, resp_ok]) as post_mock:
+            results, err = mod.extract_calls_batch_with_gemini(
+                [{"id": 0, "title": "MOFSL bullish on HDFC Bank; TP 2150", "tier": "T2"}],
+                self.by_name,
+                self.by_sym,
+                api_key="test-key",
+                max_retries=2,
+                backoff_base=1.0,
+                max_backoff=5.0,
+                sleep_fn=sleeps.append,
+            )
+        self.assertEqual(err, "")
+        self.assertEqual(results[0][0]["symbol"], "HDFCBANK")
+        self.assertEqual(post_mock.call_count, 2)
+        self.assertEqual(sleeps, [5.0])
 
 
 if __name__ == "__main__":
