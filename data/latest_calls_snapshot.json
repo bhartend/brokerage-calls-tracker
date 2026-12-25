@@ -1,13 +1,15 @@
 {
-  "synced_at": "2026-12-25T12:51:05.448179+05:30",
+  "synced_at": "2026-12-25T13:14:49.811404+05:30",
   "feeds_succeeded": 4,
   "feeds_failed": 0,
   "feed_errors": [],
-  "items_seen": 280,
+  "items_seen": 279,
   "date_parse_failures": 34,
-  "gemini_calls_used": 25,
+  "gemini_calls_used": 1,
   "gemini_promoted": 0,
   "gemini_skipped_stale": 24,
   "gemini_skipped_non_nse": 1,
+  "gemini_skipped_circuit_open": 40,
+  "gemini_circuit_open": true,
   "new_calls": []
 }
