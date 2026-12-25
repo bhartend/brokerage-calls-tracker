@@ -589,7 +589,7 @@ class TestHeadersAndGeminiPrefilter(unittest.TestCase):
         self.assertEqual(snap["gemini_skipped_stale"], 1)
         self.assertEqual(snap["gemini_skipped_non_nse"], 2)
         self.assertIn(
-            "1 Gemini calls (0 promoted, 1 skipped stale, 2 skipped non-NSE/non-call).",
+            "1 Gemini calls (0 promoted, 1 skipped stale, 2 skipped non-NSE/non-call, 0 skipped circuit-open).",
             buf.getvalue(),
         )
 
@@ -691,6 +691,225 @@ class TestHeadersAndGeminiPrefilter(unittest.TestCase):
         self.assertIn(mod.FALLBACK_GEMINI_MODEL, post_mock.call_args_list[1][0][0])
         self.assertNotIn(secret_key, buf.getvalue())
         self.assertIn("retrying with gemini-2.5-flash", buf.getvalue())
+
+
+class TestGeminiCircuitBreakerAndPacing(unittest.TestCase):
+    def setUp(self):
+        self.universe_rows = make_universe_rows()
+        self.by_name, self.by_sym = mod.load_universe(FakeWS(self.universe_rows))
+
+    @staticmethod
+    def _make_err_resp(status_code, payload, headers=None):
+        class FakeHTTPError(Exception):
+            def __init__(self, response):
+                super().__init__(f"HTTP {status_code}")
+                self.response = response
+
+        def _raise():
+            raise FakeHTTPError(resp)
+
+        resp = types.SimpleNamespace(
+            status_code=status_code,
+            headers=headers or {},
+            json=lambda: payload,
+            text=json.dumps(payload),
+            raise_for_status=_raise,
+        )
+        return resp
+
+    def test_hard_429_resource_exhausted_fails_fast_without_retry_or_key_leak(self):
+        secret_key = "AIzaSyFakeQuotaSecret9876543210abcde"
+        sleeps = []
+        resp_429 = self._make_err_resp(
+            429,
+            {
+                "error": {
+                    "status": "RESOURCE_EXHAUSTED",
+                    "message": f"You exceeded your current quota for {secret_key} (key=othersecret).",
+                }
+            },
+        )
+        buf = io.StringIO()
+        with (
+            mock.patch.object(mod.requests, "post", return_value=resp_429) as post_mock,
+            contextlib.redirect_stdout(buf),
+        ):
+            parsed, reason = mod.extract_call_with_gemini(
+                "Street desk sees upside on Indian midcap",
+                "T2",
+                self.by_name,
+                self.by_sym,
+                api_key=secret_key,
+                max_retries=2,
+                sleep_fn=sleeps.append,
+            )
+        self.assertIsNone(parsed)
+        self.assertEqual(post_mock.call_count, 1)
+        self.assertEqual(sleeps, [])
+        self.assertIn("HTTPError 429", reason)
+        self.assertIn("RESOURCE_EXHAUSTED", reason)
+        self.assertTrue(mod._is_circuit_breaker_error(reason))
+        self.assertNotIn(secret_key, reason)
+        self.assertNotIn("othersecret", reason)
+        self.assertNotIn(secret_key, buf.getvalue())
+
+    def test_reprocess_review_429_circuit_breaker_logs_once_and_skips_rest(self):
+        secret_key = "AIzaSyFakeBreakerSecret1234567890abcd"
+        today_str = datetime.now(mod.IST).strftime("%Y-%m-%d")
+        review_rows = [
+            [today_str, f"Unmatched Indian brokerage call #{i}", f"https://ex/{i}", "Missing rating", "Pending"]
+            for i in range(1, 5)
+        ]
+        resp_429 = self._make_err_resp(
+            429,
+            {
+                "error": {
+                    "status": "RESOURCE_EXHAUSTED",
+                    "message": f"Quota exceeded for {secret_key}",
+                }
+            },
+        )
+        sleeps = []
+        buf = io.StringIO()
+        with (
+            mock.patch.object(mod.requests, "post", return_value=resp_429) as post_mock,
+            contextlib.redirect_stdout(buf),
+        ):
+            result = mod.reprocess_review_rows(
+                review_rows,
+                self.by_name,
+                self.by_sym,
+                existing_calls=[],
+                api_key=secret_key,
+                pacing_seconds=0.5,
+                sleep_fn=sleeps.append,
+            )
+        self.assertEqual(post_mock.call_count, 1)
+        self.assertEqual(result["gemini_used"], 1)
+        self.assertTrue(result["circuit_open"])
+        self.assertEqual(result["skipped_circuit_open"], 3)
+        self.assertEqual(sleeps, [])
+        out = buf.getvalue()
+        self.assertEqual(out.count("Gemini HTTP 429"), 1)
+        self.assertEqual(out.count("circuit-breaker OPEN"), 1)
+        self.assertNotIn(secret_key, out)
+        for item in result["remaining"][1:]:
+            self.assertIn("circuit_breaker_open", item["reason"])
+            self.assertNotIn(secret_key, item["reason"])
+
+    def test_main_429_circuit_breaker_halts_remaining_calls_and_records_snapshot(self):
+        secret_key = "AIzaSyFakeMainSecret0000111122223333"
+        today_rfc = datetime.now(mod.IST).strftime("%a, %d %b %Y 04:00:00 +0530")
+        rss_xml = f"""<?xml version="1.0"?><rss><channel>
+          <item><title>Desk note A on midcap stock</title><link>https://ex/a</link><pubDate>{today_rfc}</pubDate></item>
+          <item><title>Desk note B on midcap stock</title><link>https://ex/b</link><pubDate>{today_rfc}</pubDate></item>
+          <item><title>Desk note C on midcap stock</title><link>https://ex/c</link><pubDate>{today_rfc}</pubDate></item>
+        </channel></rss>"""
+        ws_u = FakeWS(self.universe_rows)
+        ws_c = FakeWS([list(BASE_CALLS_HEADER)])
+        ws_r = FakeWS([["Date", "Headline", "Link", "Reason", "Status"]])
+        ws_n = FakeWS([["Date", "Stock", "Channel", "Sentiment", "Headline", "Link"]])
+        fake_sh = FakeSH({"Calls_Log": ws_c, "Review_Queue": ws_r, "Noise_Meter": ws_n, "Universe_Map": ws_u})
+
+        def _fake_get(url, *a, **kw):
+            if "nseindia" in url:
+                raise RuntimeError("skip nse")
+            body = rss_xml if "economictimes" in url else "<rss><channel></channel></rss>"
+            return types.SimpleNamespace(content=body.encode("utf-8"), raise_for_status=lambda: None)
+
+        resp_429 = self._make_err_resp(
+            429,
+            {"error": {"status": "RESOURCE_EXHAUSTED", "message": f"Quota hit {secret_key}"}},
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            orig_cwd = os.getcwd()
+            os.chdir(td)
+            buf = io.StringIO()
+            try:
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {"GEMINI_API_KEY": secret_key, "GEMINI_MIN_CALL_INTERVAL_SECONDS": "0"},
+                        clear=False,
+                    ),
+                    mock.patch.object(mod, "_open_sheets", return_value=(fake_sh, ws_c, ws_r, ws_n, ws_u)),
+                    mock.patch.object(mod.requests, "get", side_effect=_fake_get),
+                    mock.patch.object(mod.requests, "post", return_value=resp_429) as post_mock,
+                    contextlib.redirect_stdout(buf),
+                ):
+                    mod.main([])
+                snap = json.loads(Path("data/latest_calls_snapshot.json").read_text(encoding="utf-8"))
+            finally:
+                os.chdir(orig_cwd)
+
+        self.assertEqual(post_mock.call_count, 1)
+        self.assertTrue(snap["gemini_circuit_open"])
+        self.assertEqual(snap["gemini_calls_used"], 1)
+        self.assertEqual(snap["gemini_skipped_circuit_open"], 2)
+        out = buf.getvalue()
+        self.assertEqual(out.count("Gemini HTTP 429"), 1)
+        self.assertNotIn(secret_key, out)
+        self.assertIn("2 skipped circuit-open", out)
+
+    def test_transient_503_retries_with_capped_backoff_and_succeeds(self):
+        sleeps = []
+        resp_503 = self._make_err_resp(
+            503,
+            {"error": {"status": "UNAVAILABLE", "message": "High demand, retry later"}},
+            headers={"Retry-After": "999"},
+        )
+        good_payload = {
+            "stock": "HDFC Bank",
+            "nse_symbol": "HDFCBANK",
+            "brokerage": "MOFSL",
+            "raw_rating": "Buy",
+            "call_type": "Target Change",
+            "target_price_inr": 2150.0,
+            "catalyst_type": "Earnings",
+            "horizon_fit": "Invest",
+            "confidence": "high",
+        }
+        resp_ok = types.SimpleNamespace(
+            status_code=200,
+            raise_for_status=lambda: None,
+            json=lambda: {"candidates": [{"content": {"parts": [{"text": json.dumps(good_payload)}]}}]},
+        )
+        with mock.patch.object(mod.requests, "post", side_effect=[resp_503, resp_ok]) as post_mock:
+            parsed, reason = mod.extract_call_with_gemini(
+                "MOFSL bullish on HDFC Bank; TP 2150",
+                "T2",
+                self.by_name,
+                self.by_sym,
+                api_key="test-key",
+                max_retries=2,
+                backoff_base=1.0,
+                max_backoff=4.0,
+                sleep_fn=sleeps.append,
+            )
+        self.assertEqual(reason, "ok")
+        self.assertIsNotNone(parsed)
+        self.assertEqual(post_mock.call_count, 2)
+        self.assertEqual(sleeps, [4.0])  # Retry-After=999 capped at max_backoff=4.0
+
+    def test_pacing_sleeps_between_sequential_gemini_calls_only(self):
+        today_str = datetime.now(mod.IST).strftime("%Y-%m-%d")
+        review_rows = [
+            [today_str, f"Unmatched Indian call #{i}", f"https://ex/p{i}", "Missing rating", "Pending"]
+            for i in range(1, 4)
+        ]
+        sleeps = []
+        with mock.patch.object(mod, "extract_call_with_gemini", return_value=(None, "Gemini: confidence=low")):
+            mod.reprocess_review_rows(
+                review_rows,
+                self.by_name,
+                self.by_sym,
+                existing_calls=[],
+                api_key="test-key",
+                pacing_seconds=0.75,
+                sleep_fn=sleeps.append,
+            )
+        self.assertEqual(sleeps, [0.75, 0.75])  # Only between calls (3 calls -> 2 sleeps)
 
 
 if __name__ == "__main__":
