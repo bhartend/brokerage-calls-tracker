@@ -1,3 +1,4 @@
+import argparse
 import csv
 import html
 import io
@@ -16,12 +17,52 @@ from google.oauth2.service_account import Credentials
 
 IST = timezone(timedelta(hours=5, minutes=30))
 NIFTY500_CSV_URL = "https://archives.nseindia.com/content/indices/ind_nifty500list.csv"
+YAHOO_CHART_URL_TEMPLATE = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}.NS?range=5d&interval=1d"
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+GEMINI_API_URL_TEMPLATE = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+MAX_GEMINI_FALLBACK_PER_RUN = 25
 MIN_NIFTY500_ROWS = 450
 MAX_NIFTY500_REMOVALS_PER_RUN = 60
 BLANK_TARGET_DEDUP_DAYS = 14
 MAX_VALID_TARGET = 1_000_000.0
 SHEETS_EPOCH = datetime(1899, 12, 30)
 _AMBIGUOUS = "__AMBIGUOUS__"
+
+CALLS_LOG_BASE_COLS = 15  # Existing A:O preserved identically
+CALLS_LOG_EXTRA_HEADERS = [
+    "Call_Date_Close",
+    "Previous_Target_INR",
+    "Target_Delta_Pct",
+    "Revision_Type",
+    "Extraction_Source",
+]
+CALLS_LOG_COLS = CALLS_LOG_BASE_COLS + len(CALLS_LOG_EXTRA_HEADERS)  # A:T (20 cols)
+
+GEMINI_RESPONSE_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "stock": {"type": "STRING"},
+        "nse_symbol": {"type": "STRING"},
+        "brokerage": {"type": "STRING"},
+        "raw_rating": {"type": "STRING"},
+        "call_type": {"type": "STRING"},
+        "target_price_inr": {"type": "NUMBER", "nullable": True},
+        "catalyst_type": {"type": "STRING"},
+        "horizon_fit": {"type": "STRING"},
+        "confidence": {"type": "STRING", "enum": ["high", "medium", "low"]},
+    },
+    "required": [
+        "stock",
+        "nse_symbol",
+        "brokerage",
+        "raw_rating",
+        "call_type",
+        "target_price_inr",
+        "catalyst_type",
+        "horizon_fit",
+        "confidence",
+    ],
+}
 
 FEEDS = [
     ("ET Markets Recos", "T2", "https://economictimes.indiatimes.com/markets/stocks/recos/rssfeeds/3053611.cms"),
@@ -53,34 +94,129 @@ BROKERAGE_ALLOWLIST = [
     ("Goldman Sachs", r"\bgoldman\s+sachs\b|\bgoldman\b"),
     ("Morgan Stanley", r"\bmorgan\s+stanley\b"),
     ("Citi", r"\bciti\b|\bcitigroup\b"),
-    ("JPMorgan", r"\bjp\s*morgan\b|\bjpm\b"),
+    ("JPMorgan", r"\bj\.?p\.?\s*morgan\b|\bjpm\b"),
     ("Macquarie", r"\bmacquarie\b"),
     ("CLSA", r"\bclsa\b"),
     ("Jefferies", r"\bjefferies\b"),
     ("HSBC", r"\bhsbc\b"),
     ("Nomura", r"\bnomura\b"),
     ("UBS", r"\bubs\b"),
-    ("BofA Securities", r"\bbofa\b|\bbank\s+of\s+america\b"),
+    ("BofA Securities", r"\bbofa(?:\s+sec(?:urities)?)?\b|\bbank\s+of\s+america\b|\bbaml\b"),
     ("Bernstein", r"\bbernstein\b"),
-    ("Motilal Oswal", r"\bmotilal\s+oswal\b|\bmofsl\b"),
+    ("Motilal Oswal", r"\bmotilal\s+oswal(?:\s+financial(?:\s+services)?)?\b|\bmofsl\b|\bmosl\b"),
     ("Nuvama", r"\bnuvama\b"),
-    ("ICICI Securities", r"\bicici\s+securities\b|\bi-?sec\b"),
-    ("HDFC Securities", r"\bhdfc\s+securities\b|\bhdfc\s+sec\b"),
-    ("Kotak Institutional", r"\bkotak\s+institutional\b|\bkotak\s+securities\b"),
+    ("ICICI Securities", r"\bicici\s+sec(?:urities)?\b|\bi-?sec\b|\bicici\s+direct\b"),
+    ("HDFC Securities", r"\bhdfc\s+sec(?:urities)?\b"),
+    ("Kotak Institutional", r"\bkotak\s+institutional(?:\s+equities)?\b|\bkotak\s+sec(?:urities)?\b"),
     ("Emkay Global", r"\bemkay(?:\s+global)?\b"),
-    ("Elara Capital", r"\belara(?:\s+capital)?\b"),
-    ("Axis Direct", r"\baxis\s+direct\b|\baxis\s+securities\b"),
-    ("BOB Capital Markets", r"\bbob\s+capital\b|\bbobcaps\b"),
+    ("Elara Capital", r"\belara(?:\s+(?:capital|securities))?\b"),
+    ("Axis Direct", r"\baxis\s+direct\b|\baxis\s+sec(?:urities)?\b|\baxis\s+capital\b"),
+    ("BOB Capital Markets", r"\bbob\s+capital(?:\s+markets)?\b|\bbobcaps\b"),
     ("Anand Rathi", r"\banand\s+rathi\b"),
-    ("JM Financial", r"\bjm\s+financial\b"),
+    ("JM Financial", r"\bjm\s+fin(?:ancial)?\b|\bjmfl\b"),
     ("Prabhudas Lilladher", r"\bprabhudas\s+lilladher\b|\bpl\s+capital\b"),
     ("Sharekhan", r"\bsharekhan\b"),
     ("Nirmal Bang", r"\bnirmal\s+bang\b"),
     ("Systematix", r"\bsystematix\b"),
-    ("Antique Stock Broking", r"\bantique\b"),
+    ("Antique Stock Broking", r"\bantique(?:\s+stock\s+broking)?\b"),
     ("Centrum", r"\bcentrum\b"),
     ("Geojit", r"\bgeojit\b"),
 ]
+
+# Explicit alias table for canonicalizing already-extracted brokerage names (column D, Gemini output, etc.)
+# Safe to include bare names like "kotak" here since this table is never used for free-text headline scanning.
+BROKERAGE_ALIASES = {
+    "goldman sachs": "Goldman Sachs",
+    "goldman": "Goldman Sachs",
+    "gs": "Goldman Sachs",
+    "morgan stanley": "Morgan Stanley",
+    "ms": "Morgan Stanley",
+    "citi": "Citi",
+    "citigroup": "Citi",
+    "citi research": "Citi",
+    "jpmorgan": "JPMorgan",
+    "jp morgan": "JPMorgan",
+    "j p morgan": "JPMorgan",
+    "jpm": "JPMorgan",
+    "macquarie": "Macquarie",
+    "macquarie research": "Macquarie",
+    "clsa": "CLSA",
+    "jefferies": "Jefferies",
+    "hsbc": "HSBC",
+    "nomura": "Nomura",
+    "ubs": "UBS",
+    "bofa": "BofA Securities",
+    "bofa sec": "BofA Securities",
+    "bofa securities": "BofA Securities",
+    "bank of america": "BofA Securities",
+    "bank of america securities": "BofA Securities",
+    "baml": "BofA Securities",
+    "bernstein": "Bernstein",
+    "bernstein research": "Bernstein",
+    "motilal oswal": "Motilal Oswal",
+    "motilal oswal financial": "Motilal Oswal",
+    "motilal oswal financial services": "Motilal Oswal",
+    "motilal oswal securities": "Motilal Oswal",
+    "motilal": "Motilal Oswal",
+    "mofsl": "Motilal Oswal",
+    "mosl": "Motilal Oswal",
+    "nuvama": "Nuvama",
+    "nuvama institutional": "Nuvama",
+    "nuvama institutional equities": "Nuvama",
+    "nuvama wealth": "Nuvama",
+    "icici securities": "ICICI Securities",
+    "icici sec": "ICICI Securities",
+    "i sec": "ICICI Securities",
+    "isec": "ICICI Securities",
+    "icici direct": "ICICI Securities",
+    "hdfc securities": "HDFC Securities",
+    "hdfc sec": "HDFC Securities",
+    "hsl": "HDFC Securities",
+    "kotak": "Kotak Institutional",
+    "kotak institutional": "Kotak Institutional",
+    "kotak institutional equities": "Kotak Institutional",
+    "kotak securities": "Kotak Institutional",
+    "kotak sec": "Kotak Institutional",
+    "kie": "Kotak Institutional",
+    "emkay": "Emkay Global",
+    "emkay global": "Emkay Global",
+    "emkay global financial services": "Emkay Global",
+    "elara": "Elara Capital",
+    "elara capital": "Elara Capital",
+    "elara securities": "Elara Capital",
+    "axis direct": "Axis Direct",
+    "axis sec": "Axis Direct",
+    "axis securities": "Axis Direct",
+    "axis capital": "Axis Direct",
+    "bob capital": "BOB Capital Markets",
+    "bob capital markets": "BOB Capital Markets",
+    "bobcaps": "BOB Capital Markets",
+    "anand rathi": "Anand Rathi",
+    "anand rathi shares": "Anand Rathi",
+    "jm financial": "JM Financial",
+    "jm fin": "JM Financial",
+    "jm financial institutional": "JM Financial",
+    "jm financial institutional securities": "JM Financial",
+    "jmfl": "JM Financial",
+    "prabhudas lilladher": "Prabhudas Lilladher",
+    "prabhudas": "Prabhudas Lilladher",
+    "pl capital": "Prabhudas Lilladher",
+    "pl": "Prabhudas Lilladher",
+    "sharekhan": "Sharekhan",
+    "mirae asset sharekhan": "Sharekhan",
+    "nirmal bang": "Nirmal Bang",
+    "nirmal bang institutional": "Nirmal Bang",
+    "systematix": "Systematix",
+    "systematix institutional": "Systematix",
+    "antique": "Antique Stock Broking",
+    "antique broking": "Antique Stock Broking",
+    "antique stock broking": "Antique Stock Broking",
+    "centrum": "Centrum",
+    "centrum broking": "Centrum",
+    "geojit": "Geojit",
+    "geojit financial": "Geojit",
+    "geojit financial services": "Geojit",
+}
 
 # Business-channel & media outlets routed to Noise_Meter
 NOISE_CHANNELS = [
@@ -227,7 +363,11 @@ ALIASES = {
     "larsen & toubro": "LT",
     "larsen and toubro": "LT",
     "l&t finance": "LTF",
+    "l&t fin": "LTF",
     "lt finance": "LTF",
+    "larsen & toubro finance": "LTF",
+    "larsen and toubro finance": "LTF",
+    "larsen and toubro fin": "LTF",
     "ltts": "LTTS",
     "m&m": "M&M",
     "mahindra & mahindra": "M&M",
@@ -853,21 +993,281 @@ def merge_continuation_clauses(raw_clauses: list) -> list:
     return merged
 
 
+def _norm_brokerage_alias_key(name: str) -> str:
+    s = html.unescape(name or "").lower().strip()
+    s = re.sub(r"\b(?:limited|ltd|pvt|private|india)\b\.?", " ", s)
+    s = re.sub(r"[^a-z0-9\s]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def canonical_brokerage(name: str) -> str:
+    """Resolve brokerage aliases/abbreviations/legal names to a single canonical display name."""
+    raw = (name or "").strip()
+    if not raw:
+        return ""
+    key = _norm_brokerage_alias_key(raw)
+    if key in BROKERAGE_ALIASES:
+        return BROKERAGE_ALIASES[key]
+    detected = detect_brokerage(raw)
+    if detected:
+        return detected
+    return raw
+
+
+def rating_to_bucket(raw_rating: str) -> str:
+    low = normalize_rating_key(raw_rating)
+    if low in {"high conviction outperform", "strong buy", "buy", "accumulate", "outperform", "overweight", "add"}:
+        return "Buy/Bullish"
+    if low in {"sell", "reduce", "underperform", "underweight"}:
+        return "Sell/Reduce"
+    if low in {"equal weight", "hold", "neutral", "market perform"}:
+        return "Neutral/Hold"
+    return ""
+
+
+def _canonical_call_type(val: str) -> str:
+    low = (val or "").strip().lower()
+    if "initiat" in low:
+        return "Initiation"
+    if "upgrad" in low:
+        return "Upgrade"
+    if "downgrad" in low:
+        return "Downgrade"
+    if any(k in low for k in ("target", "rais", "hike", "cut", "lower", "revis", "lift", "trim")):
+        return "Target Change"
+    if any(k in low for k in ("maintain", "retain", "reiterat", "keep", "remain")):
+        return "Reiterate"
+    return "Note"
+
+
+def _canonical_catalyst(val: str) -> str:
+    low = (val or "").strip().lower()
+    if any(k in low for k in ("earning", "q1", "q2", "q3", "q4", "fy", "result", "margin", "ebitda", "pat")):
+        return "Earnings"
+    if any(k in low for k in ("capex", "expansion", "capacity", "plant", "semiconductor")):
+        return "Capex"
+    if any(k in low for k in ("deal", "acquir", "merger", "m&a")):
+        return "M&A"
+    if any(k in low for k in ("order", "contract", "tender")):
+        return "Order Win"
+    if any(k in low for k in ("sebi", "rbi", "regulat", "notice", "audit")):
+        return "Regulatory"
+    if any(k in low for k in ("governance", "resign", "pledge")):
+        return "Governance"
+    return "Rating"
+
+
+def _canonical_horizon(val: str, call_type: str, catalyst: str) -> str:
+    low = (val or "").strip().lower()
+    if low in {"trade", "invest", "both"}:
+        return low.capitalize()
+    if any(k in low for k in ("tactical", "intraday", "weekly", "short", "momentum")):
+        return "Trade"
+    if call_type == "Initiation" or catalyst in {"Capex", "M&A", "Governance"}:
+        return "Invest"
+    return "Both"
+
+
+def compute_target_revision(new_target, prior_target):
+    """
+    Compute (Previous_Target_INR, Target_Delta_Pct, Revision_Type).
+    Revision_Type is strictly one of: New | Raise | Cut | Maintain.
+    """
+    new_num = normalize_target_number(new_target)
+    prior_num = normalize_target_number(prior_target)
+    if prior_num is None:
+        return "", "", "New"
+    if new_num is None:
+        return prior_num, "", "Maintain"
+    delta_pct = round(((new_num - prior_num) / prior_num) * 100.0, 2)
+    if abs(new_num - prior_num) < 1e-6:
+        return prior_num, 0.0, "Maintain"
+    if new_num > prior_num:
+        return prior_num, delta_pct, "Raise"
+    return prior_num, delta_pct, "Cut"
+
+
+def fetch_nse_close_price(symbol: str, call_date: str = None, cache: dict = None):
+    """
+    Fetch static NSE daily close price via Yahoo Finance chart API for point-in-time
+    storage in Call_Date_Close (column P). Returns float or "" on failure.
+    """
+    sym = (symbol or "").strip().upper()
+    if not sym:
+        return ""
+    cache_key = (sym, call_date or "")
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
+    url = YAHOO_CHART_URL_TEMPLATE.format(symbol=quote_plus(sym))
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; EquityTrackerBot/1.0)"}
+    close_val = ""
+    try:
+        resp = requests.get(url, headers=headers, timeout=10)
+        resp.raise_for_status()
+        payload = resp.json()
+        result = ((payload.get("chart") or {}).get("result") or [None])[0] or {}
+        timestamps = result.get("timestamp") or []
+        closes = (((result.get("indicators") or {}).get("quote") or [{}])[0]).get("close") or []
+        bars = []
+        for ts, px in zip(timestamps, closes):
+            if px is None:
+                continue
+            num = normalize_target_number(px)
+            if num is None:
+                continue
+            bar_date = datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(IST).strftime("%Y-%m-%d")
+            bars.append((bar_date, round(num, 2)))
+        if bars:
+            if call_date:
+                eligible = [b for b in bars if b[0] <= call_date]
+                close_val = eligible[-1][1] if eligible else bars[-1][1]
+            else:
+                close_val = bars[-1][1]
+    except Exception as exc:
+        print(f"Close price fetch warning ({sym}): {exc}")
+        close_val = ""
+    if cache is not None:
+        cache[cache_key] = close_val
+    return close_val
+
+
+def _parse_gemini_json_text(text: str):
+    raw = (text or "").strip()
+    if raw.startswith("```"):
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I | re.S).strip()
+    return json.loads(raw)
+
+
+def validate_gemini_extraction(payload, title: str, tier: str, by_name: dict, by_sym: dict):
+    """
+    Validate strict Gemini JSON schema and verify stock resolves to a valid Universe_Map
+    symbol with high confidence. Returns (parsed_dict, reason).
+    """
+    if not isinstance(payload, dict):
+        return None, "Gemini: non-object JSON response"
+
+    confidence = str(payload.get("confidence") or "").strip().lower()
+    if confidence != "high":
+        return None, f"Gemini: confidence={confidence or 'missing'} (requires high)"
+
+    raw_sym = str(payload.get("nse_symbol") or "").strip().upper()
+    raw_stock = str(payload.get("stock") or "").strip()
+    resolved_sym = ""
+    if raw_sym and raw_sym.lower() in by_sym:
+        resolved_sym = by_sym[raw_sym.lower()]
+    if not resolved_sym and raw_stock:
+        candidate_sym = resolve_symbol(raw_stock, by_name, by_sym)
+        if candidate_sym and candidate_sym.lower() in by_sym:
+            resolved_sym = by_sym[candidate_sym.lower()]
+    if not resolved_sym:
+        return None, f"Gemini: unresolved or non-Universe_Map symbol ({raw_sym or raw_stock or 'blank'})"
+
+    raw_brok = str(payload.get("brokerage") or "").strip()
+    if not raw_brok or raw_brok.lower() in {"unknown", "n/a", "na", "none", "null"}:
+        return None, "Gemini: missing brokerage"
+    brok = canonical_brokerage(raw_brok)
+
+    raw_rating = str(payload.get("raw_rating") or "").strip()
+    bucket = rating_to_bucket(raw_rating)
+    if not bucket:
+        return None, f"Gemini: unrecognized rating ({raw_rating or 'blank'})"
+
+    target_raw = payload.get("target_price_inr")
+    target = ""
+    if target_raw is not None and target_raw != "":
+        parsed_t = normalize_target_number(target_raw)
+        if parsed_t is None:
+            return None, f"Gemini: invalid target_price_inr ({target_raw!r})"
+        target = parsed_t
+
+    call_type = _canonical_call_type(payload.get("call_type") or "")
+    catalyst = _canonical_catalyst(payload.get("catalyst_type") or "")
+    horizon = _canonical_horizon(payload.get("horizon_fit") or "", call_type, catalyst)
+
+    return {
+        "stock": raw_stock or resolved_sym,
+        "symbol": resolved_sym,
+        "brokerage": brok,
+        "bucket": bucket,
+        "raw_rating": raw_rating,
+        "call_type": call_type,
+        "target": target,
+        "tier": tier,
+        "horizon": horizon,
+        "catalyst": catalyst,
+        "note": title.strip(),
+        "extraction_source": "gemini_fallback",
+    }, "ok"
+
+
+def extract_call_with_gemini(
+    title: str,
+    tier: str,
+    by_name: dict,
+    by_sym: dict,
+    api_key: str = None,
+    model: str = None,
+    timeout: int = 20,
+):
+    """
+    Optional Gemini REST API fallback for headlines that fail primary regex parsing.
+    Silently skipped (no network call, no crash) when GEMINI_API_KEY is unset.
+    """
+    key = (os.environ.get("GEMINI_API_KEY") if api_key is None else api_key) or ""
+    key = key.strip()
+    if not key:
+        return None, "gemini_skipped_no_key"
+
+    model_name = (model or os.environ.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL).strip()
+    url = GEMINI_API_URL_TEMPLATE.format(model=quote_plus(model_name))
+    prompt = (
+        "Extract a single Indian equity brokerage research call from this headline as strict JSON. "
+        "If the headline is not a single brokerage rating call, or any required fact is unclear/missing, "
+        "set confidence to 'low'. Never invent target prices or symbols. "
+        "target_price_inr must be a number in INR or null.\n\n"
+        f"Headline: {title}"
+    )
+    body = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0,
+            "responseMimeType": "application/json",
+            "responseSchema": GEMINI_RESPONSE_SCHEMA,
+        },
+    }
+    try:
+        resp = requests.post(
+            url,
+            headers={"Content-Type": "application/json", "x-goog-api-key": key},
+            json=body,
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        candidates = data.get("candidates") or []
+        parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+        text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
+        if not text.strip():
+            return None, "Gemini: empty response"
+        payload = _parse_gemini_json_text(text)
+    except Exception as exc:
+        return None, f"Gemini error ({type(exc).__name__})"
+
+    return validate_gemini_extraction(payload, title, tier, by_name, by_sym)
+
+
 def parse_clause(clause: str, full_title: str, tier: str, by_name: dict, by_sym: dict):
     brokerage = detect_brokerage(clause) or detect_brokerage(full_title)
     if not brokerage:
         return None
+    brokerage = canonical_brokerage(brokerage)
 
     raw_rating = extract_rating(clause)
     if not raw_rating:
         return None
-    low = normalize_rating_key(raw_rating)
-    if low in {"high conviction outperform", "strong buy", "buy", "accumulate", "outperform", "overweight", "add"}:
-        bucket = "Buy/Bullish"
-    elif low in {"sell", "reduce", "underperform", "underweight"}:
-        bucket = "Sell/Reduce"
-    else:
-        bucket = "Neutral/Hold"
+    bucket = rating_to_bucket(raw_rating)
+    if not bucket:
+        return None
 
     if re.search(r"\binitiat", clause, re.I):
         call_type = "Initiation"
@@ -942,6 +1342,7 @@ def parse_clause(clause: str, full_title: str, tier: str, by_name: dict, by_sym:
         "horizon": horizon,
         "catalyst": catalyst,
         "note": clause.strip(),
+        "extraction_source": "regex",
     }
 
 
@@ -985,10 +1386,124 @@ def canonical_entity_key(sym: str, stock: str, by_name: dict, by_sym: dict) -> s
 
 
 def canonical_brokerage_key(brokerage: str) -> str:
-    b = (brokerage or "").strip()
-    if not b:
-        return ""
-    return (detect_brokerage(b) or b).lower()
+    return canonical_brokerage(brokerage).lower()
+
+
+def build_calls_log_row(
+    date_str: str,
+    parsed: dict,
+    link: str,
+    call_date_close="",
+    previous_target="",
+    target_delta_pct="",
+    revision_type="New",
+) -> list:
+    """
+    Build a 20-column Calls_Log row preserving existing A:O (0..14) identically and
+    appending institutional metadata in P:T (15..19).
+    """
+    return [
+        # Existing A:O (0..14) — exact column order preserved
+        date_str,
+        parsed["stock"],
+        parsed["symbol"],
+        canonical_brokerage(parsed["brokerage"]),
+        parsed["bucket"],
+        parsed["raw_rating"],
+        parsed["call_type"],
+        parsed["target"],
+        "",  # I: CMP_At_Call (GOOGLEFINANCE formula added after sort)
+        "",  # J: Implied_Upside_% (formula added after sort)
+        parsed["tier"],
+        parsed["horizon"],
+        parsed["catalyst"],
+        parsed["note"],
+        link,
+        # Append-only P:T (15..19)
+        call_date_close,
+        previous_target,
+        target_delta_pct,
+        revision_type,
+        parsed.get("extraction_source", "regex"),
+    ]
+
+
+def build_target_history(existing_calls: list, by_name: dict, by_sym: dict) -> dict:
+    """
+    Build {(canonical_entity_key, canonical_brokerage_key): [(date_str, target_float), ...]}
+    sorted chronologically ascending from existing Calls_Log rows.
+    """
+    history = {}
+    for r in existing_calls:
+        d_norm = normalize_sheet_date(r[0]) if len(r) >= 1 else ""
+        stock_raw = str(r[1]).strip() if len(r) >= 2 else ""
+        sym_raw = str(r[2]).strip() if len(r) >= 3 else ""
+        brok_raw = str(r[3]).strip() if len(r) >= 4 else ""
+        target_num = normalize_target_number(r[7]) if len(r) >= 8 else None
+        if not d_norm or not (stock_raw or sym_raw) or not brok_raw or target_num is None:
+            continue
+        ek = canonical_entity_key(sym_raw, stock_raw, by_name, by_sym)
+        bk = canonical_brokerage_key(brok_raw)
+        history.setdefault((ek, bk), []).append((d_norm, target_num))
+    for pair in history:
+        history[pair].sort(key=lambda item: item[0])
+    return history
+
+
+def apply_revision_tracking(new_calls: list, target_history: dict, by_name: dict, by_sym: dict):
+    """
+    Populate Q:S (Previous_Target_INR, Target_Delta_Pct, Revision_Type) in chronological
+    order across new_calls against historical (entity, brokerage) targets.
+    Also mutates a local copy of history so multiple new calls on sequential dates chain cleanly.
+    """
+    local_history = {k: list(v) for k, v in target_history.items()}
+    ordered = sorted(enumerate(new_calls), key=lambda pair: (pair[1][0] if pair[1] else "", pair[0]))
+    for _, row in ordered:
+        while len(row) < CALLS_LOG_COLS:
+            row.append("")
+        d_norm = normalize_sheet_date(row[0])
+        ek = canonical_entity_key(str(row[2]), str(row[1]), by_name, by_sym)
+        bk = canonical_brokerage_key(str(row[3]))
+        pair_hist = local_history.get((ek, bk), [])
+        prior_candidates = [item for item in pair_hist if not d_norm or item[0] <= d_norm]
+        prior_target = prior_candidates[-1][1] if prior_candidates else None
+        prev_t, delta_pct, rev_type = compute_target_revision(row[7], prior_target)
+        row[16] = prev_t
+        row[17] = delta_pct
+        row[18] = rev_type
+        new_num = normalize_target_number(row[7])
+        if new_num is not None and d_norm:
+            local_history.setdefault((ek, bk), []).append((d_norm, new_num))
+            local_history[(ek, bk)].sort(key=lambda item: item[0])
+
+
+def ensure_calls_log_extra_headers(ws_calls, existing_header: list):
+    """
+    Safely write P1:T1 headers only if those cells are blank (or already match).
+    Never modifies A1:O1 or overwrites custom user headers in P1:T1.
+    """
+    if not existing_header or not any(str(c).strip() for c in existing_header):
+        return
+    padded = list(existing_header) + [""] * max(0, CALLS_LOG_COLS - len(existing_header))
+    current_extra = [str(c).strip() for c in padded[CALLS_LOG_BASE_COLS:CALLS_LOG_COLS]]
+    if current_extra == CALLS_LOG_EXTRA_HEADERS:
+        return
+    conflicts = [
+        (col_idx_to_letter(CALLS_LOG_BASE_COLS + i + 1), cur, exp)
+        for i, (cur, exp) in enumerate(zip(current_extra, CALLS_LOG_EXTRA_HEADERS))
+        if cur and cur != exp
+    ]
+    if conflicts:
+        print(f"Calls_Log header note: leaving existing P1:T1 headers untouched (found custom values: {conflicts}).")
+        return
+    start_col = col_idx_to_letter(CALLS_LOG_BASE_COLS + 1)
+    end_col = col_idx_to_letter(CALLS_LOG_COLS)
+    ws_calls.update(
+        range_name=f"{start_col}1:{end_col}1",
+        values=[CALLS_LOG_EXTRA_HEADERS],
+        value_input_option="USER_ENTERED",
+    )
+    print(f"Initialized append-only Calls_Log headers in {start_col}1:{end_col}1.")
 
 
 def _is_richer_call(new_row: list, existing_row: list) -> bool:
@@ -1012,6 +1527,7 @@ def safe_merge_sort_write(
     value_render_option: str = "FORMATTED_VALUE",
     post_process=None,
     formula_cols: set = None,
+    format_cols: int = None,
 ):
     """
     Re-reads the worksheet, verifies row count did not shrink unexpectedly, merges
@@ -1061,41 +1577,25 @@ def safe_merge_sort_write(
         values=body,
         value_input_option="USER_ENTERED",
     )
-    inherit_row_formatting(sh, ws, last_row, min_cols)
+    inherit_row_formatting(sh, ws, last_row, format_cols if format_cols is not None else min_cols)
     print(f"Synced {len(new_rows)} new rows to {label} ({len(body)} total), sorted, and preserved formatting.")
 
 
-def main():
-    creds_info = json.loads(os.environ["GCP_SERVICE_ACCOUNT_JSON"])
-    scopes = ["https://www.googleapis.com/auth/spreadsheets"]
-    creds = Credentials.from_service_account_info(creds_info, scopes=scopes)
-    gc = gspread.authorize(creds)
+def _apply_calls_formulas(body: list):
+    """Refresh live GOOGLEFINANCE formulas in I:J while preserving static CMP_At_Call and Call_Date_Close."""
+    for idx, r in enumerate(body, start=2):
+        cmp_val = r[8]
+        if cmp_val == "" or (isinstance(cmp_val, str) and cmp_val.startswith("=")):
+            r[8] = f'=IF(C{idx}="", "", IFERROR(GOOGLEFINANCE("NSE:"&C{idx}, "price"), ""))'
+        upside_val = r[9]
+        if upside_val == "" or (isinstance(upside_val, str) and upside_val.startswith("=")):
+            r[9] = f'=IF(AND(ISNUMBER(H{idx}), ISNUMBER(I{idx}), I{idx}>0), (H{idx}-I{idx})/I{idx}, "")'
 
-    sh = gc.open_by_key(os.environ["GSHEET_ID"])
-    ws_calls = sh.worksheet("Calls_Log")
-    ws_review = sh.worksheet("Review_Queue")
-    ws_noise = sh.worksheet("Noise_Meter")
-    ws_universe = sh.worksheet("Universe_Map")
 
-    existing_review_all = ws_review.get_all_values()
-    existing_review = existing_review_all[1:] if existing_review_all else []
-    review_headlines = {r[1].lower().strip() for r in existing_review if len(r) >= 2 and r[1].strip()}
-
-    new_calls, new_reviews, new_noise, snapshot = [], [], [], []
-
-    # 1. Auto-sync Nifty 500 Universe_Map & log any rebalance diff (Added/Removed/Renamed)
-    sync_nifty500_universe(sh, ws_universe, review_headlines, new_reviews)
-
-    by_name, by_sym = load_universe(ws_universe)
-    if not by_sym:
-        raise RuntimeError("Universe_Map is empty; aborting to avoid misclassifying calls and flooding Review_Queue.")
-
-    existing_calls_all = ws_calls.get_all_values(value_render_option="FORMULA")
-    existing_calls = existing_calls_all[1:] if existing_calls_all else []
-
+def _build_dedup_state(existing_calls: list, by_name: dict, by_sym: dict):
     date_keys = set()
     call_keys = set()
-    blank_target_dates = {}  # (entity, brokerage, rating) -> list[date_str]
+    blank_target_dates = {}
     existing_links = set()
     audit_missing_sym = 0
     audit_bad_target = 0
@@ -1131,6 +1631,289 @@ def main():
             elif d_norm:
                 blank_target_dates.setdefault((ek, bk, rk), []).append(d_norm)
 
+    return date_keys, call_keys, blank_target_dates, existing_links, audit_missing_sym, audit_bad_target
+
+
+def reprocess_review_rows(
+    review_rows: list,
+    by_name: dict,
+    by_sym: dict,
+    existing_calls: list = None,
+    api_key: str = None,
+    tier: str = "T2",
+    max_gemini_calls: int = MAX_GEMINI_FALLBACK_PER_RUN,
+    price_fetcher=None,
+) -> dict:
+    """
+    Pure helper to test/reprocess existing Pending Review_Queue rows with regex first,
+    then optional Gemini fallback (skipped silently if api_key/GEMINI_API_KEY is unset).
+    Returns {"promoted": [...], "resolved_indices": [...], "remaining": [...], "gemini_used": int}.
+    Never mutates Google Sheets.
+    """
+    existing_calls = existing_calls or []
+    target_history = build_target_history(existing_calls, by_name, by_sym)
+    date_keys, call_keys, blank_target_dates, existing_links, _, _ = _build_dedup_state(
+        existing_calls, by_name, by_sym
+    )
+    gemini_used = 0
+    promoted = []
+    resolved_indices = []
+    remaining = []
+    buffered_by_date_key = {}
+
+    effective_key = (os.environ.get("GEMINI_API_KEY") if api_key is None else api_key) or ""
+    effective_key = effective_key.strip()
+
+    for idx, r in enumerate(review_rows):
+        if len(r) < 2:
+            continue
+        date_str = normalize_sheet_date(r[0]) or datetime.now(IST).strftime("%Y-%m-%d")
+        title = html.unescape(str(r[1]).strip())
+        link = str(r[2]).strip() if len(r) >= 3 else ""
+        reason = str(r[3]).strip() if len(r) >= 4 else ""
+        status = str(r[4]).strip() if len(r) >= 5 else "Pending"
+        if not title or status.lower() != "pending":
+            continue
+        if reason.lower().startswith("index rebalance"):
+            remaining.append({"index": idx, "title": title, "reason": reason})
+            continue
+
+        parsed_list = parse_headline(title, tier, by_name, by_sym)
+        gemini_note = ""
+        if not parsed_list:
+            if effective_key and gemini_used < max_gemini_calls:
+                gemini_used += 1
+                gem_parsed, gem_reason = extract_call_with_gemini(
+                    title, tier, by_name, by_sym, api_key=effective_key
+                )
+                if gem_parsed:
+                    parsed_list = [gem_parsed]
+                else:
+                    gemini_note = gem_reason
+            elif not effective_key:
+                gemini_note = "gemini_skipped_no_key"
+            else:
+                gemini_note = "gemini_budget_reached"
+
+        if not parsed_list:
+            combined_reason = reason or diagnose_unmatched_headline(title, by_name, by_sym)
+            if gemini_note and gemini_note != "gemini_skipped_no_key":
+                combined_reason = f"{combined_reason} | {gemini_note}"
+            remaining.append({"index": idx, "title": title, "reason": combined_reason})
+            continue
+
+        link_key = link.lower().strip()
+        row_promoted = False
+        for parsed in parsed_list:
+            id_key = canonical_entity_key(parsed["symbol"], parsed["stock"], by_name, by_sym)
+            bk = canonical_brokerage_key(parsed["brokerage"])
+            rk = normalize_rating_key(parsed["raw_rating"])
+            tk = normalize_target_key(parsed["target"])
+            dk = f"{date_str}|{id_key}|{bk}"
+            ck = f"{id_key}|{bk}|{rk}|{tk}"
+
+            close_px = ""
+            if price_fetcher is not None:
+                close_px = price_fetcher(parsed["symbol"], date_str)
+            row = build_calls_log_row(date_str, parsed, link, call_date_close=close_px)
+
+            if dk in buffered_by_date_key:
+                buf_idx = buffered_by_date_key[dk]
+                if _is_richer_call(row, promoted[buf_idx]):
+                    promoted[buf_idx] = row
+                    if tk:
+                        call_keys.add(ck)
+                row_promoted = True
+                continue
+            if dk in date_keys or (link_key and link_key in existing_links):
+                row_promoted = True
+                continue
+            if tk and ck in call_keys:
+                row_promoted = True
+                continue
+            if not tk:
+                prior_dates = blank_target_dates.get((id_key, bk, rk), [])
+                try:
+                    cur_dt = datetime.strptime(date_str, "%Y-%m-%d").date()
+                    if any(
+                        abs((cur_dt - datetime.strptime(pd, "%Y-%m-%d").date()).days) <= BLANK_TARGET_DEDUP_DAYS
+                        for pd in prior_dates
+                    ):
+                        row_promoted = True
+                        continue
+                except ValueError:
+                    pass
+
+            date_keys.add(dk)
+            if link_key:
+                existing_links.add(link_key)
+            if tk:
+                call_keys.add(ck)
+            else:
+                blank_target_dates.setdefault((id_key, bk, rk), []).append(date_str)
+            buffered_by_date_key[dk] = len(promoted)
+            promoted.append(row)
+            row_promoted = True
+
+        if row_promoted:
+            resolved_indices.append(idx)
+
+    if promoted:
+        apply_revision_tracking(promoted, target_history, by_name, by_sym)
+
+    return {
+        "promoted": promoted,
+        "resolved_indices": resolved_indices,
+        "remaining": remaining,
+        "gemini_used": gemini_used,
+    }
+
+
+def _open_sheets():
+    creds_info = json.loads(os.environ["GCP_SERVICE_ACCOUNT_JSON"])
+    scopes = ["https://www.googleapis.com/auth/spreadsheets"]
+    creds = Credentials.from_service_account_info(creds_info, scopes=scopes)
+    gc = gspread.authorize(creds)
+    sh = gc.open_by_key(os.environ["GSHEET_ID"])
+    return (
+        sh,
+        sh.worksheet("Calls_Log"),
+        sh.worksheet("Review_Queue"),
+        sh.worksheet("Noise_Meter"),
+        sh.worksheet("Universe_Map"),
+    )
+
+
+def run_reprocess_review(apply_changes: bool = False):
+    sh, ws_calls, ws_review, _, ws_universe = _open_sheets()
+    by_name, by_sym = load_universe(ws_universe)
+    if not by_sym:
+        raise RuntimeError("Universe_Map is empty; aborting --reprocess-review.")
+    existing_calls_all = ws_calls.get_all_values(value_render_option="FORMULA")
+    existing_calls = existing_calls_all[1:] if existing_calls_all else []
+    existing_review_all = ws_review.get_all_values()
+    existing_review = existing_review_all[1:] if existing_review_all else []
+
+    price_cache = {}
+    fetcher = (lambda sym, d: fetch_nse_close_price(sym, d, cache=price_cache)) if apply_changes else None
+    result = reprocess_review_rows(
+        existing_review,
+        by_name,
+        by_sym,
+        existing_calls=existing_calls,
+        price_fetcher=fetcher,
+    )
+    print(
+        f"Review_Queue reprocess ({'APPLY' if apply_changes else 'DRY-RUN'}): "
+        f"{len(result['promoted'])} call(s) matched, "
+        f"{len(result['resolved_indices'])} review row(s) resolvable, "
+        f"{len(result['remaining'])} remaining, "
+        f"{result['gemini_used']} Gemini call(s)."
+    )
+    if not apply_changes:
+        print(json.dumps({
+            "dry_run": True,
+            "promoted_preview": [
+                {
+                    "date": r[0],
+                    "stock": r[1],
+                    "symbol": r[2],
+                    "brokerage": r[3],
+                    "rating": r[5],
+                    "target": r[7],
+                    "revision_type": r[18],
+                    "source": r[19],
+                }
+                for r in result["promoted"]
+            ],
+            "remaining_count": len(result["remaining"]),
+            "remaining_preview": result["remaining"][:20],
+        }, indent=2))
+        return
+
+    if result["promoted"]:
+        ensure_calls_log_extra_headers(ws_calls, existing_calls_all[0] if existing_calls_all else [])
+        safe_merge_sort_write(
+            sh,
+            ws_calls,
+            expected_existing_count=len(existing_calls),
+            new_rows=result["promoted"],
+            min_cols=CALLS_LOG_COLS,
+            label="Calls_Log",
+            value_render_option="FORMULA",
+            post_process=_apply_calls_formulas,
+            format_cols=CALLS_LOG_BASE_COLS,
+        )
+    if result["resolved_indices"] and existing_review_all:
+        updated_review = [list(r) for r in existing_review]
+        for idx in result["resolved_indices"]:
+            while len(updated_review[idx]) < 5:
+                updated_review[idx].append("")
+            updated_review[idx][4] = "Resolved"
+        last_row = len(updated_review) + 1
+        ws_review.update(
+            range_name=f"A2:E{last_row}",
+            values=[r[:5] for r in updated_review],
+            value_input_option="USER_ENTERED",
+        )
+        print(f"Marked {len(result['resolved_indices'])} Review_Queue row(s) as Resolved.")
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Fetch, parse, and sync NSE brokerage calls.")
+    parser.add_argument(
+        "--reprocess-review",
+        action="store_true",
+        help="Reprocess Pending Review_Queue rows (dry-run by default unless --apply is passed).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run --reprocess-review without modifying live Google Sheets.",
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Explicitly apply --reprocess-review promotions to live Google Sheets.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if args.reprocess_review:
+        apply_changes = bool(args.apply and not args.dry_run)
+        run_reprocess_review(apply_changes=apply_changes)
+        return
+
+    sh, ws_calls, ws_review, ws_noise, ws_universe = _open_sheets()
+
+    existing_review_all = ws_review.get_all_values()
+    existing_review = existing_review_all[1:] if existing_review_all else []
+    review_headlines = {r[1].lower().strip() for r in existing_review if len(r) >= 2 and r[1].strip()}
+
+    new_calls, new_reviews, new_noise, snapshot = [], [], [], []
+
+    # 1. Auto-sync Nifty 500 Universe_Map & log any rebalance diff (Added/Removed/Renamed)
+    sync_nifty500_universe(sh, ws_universe, review_headlines, new_reviews)
+
+    by_name, by_sym = load_universe(ws_universe)
+    if not by_sym:
+        raise RuntimeError("Universe_Map is empty; aborting to avoid misclassifying calls and flooding Review_Queue.")
+
+    existing_calls_all = ws_calls.get_all_values(value_render_option="FORMULA")
+    existing_calls = existing_calls_all[1:] if existing_calls_all else []
+
+    (
+        date_keys,
+        call_keys,
+        blank_target_dates,
+        existing_links,
+        audit_missing_sym,
+        audit_bad_target,
+    ) = _build_dedup_state(existing_calls, by_name, by_sym)
+    target_history = build_target_history(existing_calls, by_name, by_sym)
+
     if audit_missing_sym or audit_bad_target:
         print(f"Calls_Log audit note: {audit_missing_sym} rows missing NSE_Symbol, {audit_bad_target} rows with malformed Target.")
 
@@ -1149,6 +1932,12 @@ def main():
     feed_errors = []
     items_seen = 0
     date_parse_failures = 0
+    gemini_api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+    raw_gemini_max = (os.environ.get("GEMINI_MAX_CALLS_PER_RUN") or "").strip()
+    gemini_max_calls = int(raw_gemini_max) if raw_gemini_max.isdigit() else MAX_GEMINI_FALLBACK_PER_RUN
+    gemini_calls_used = 0
+    gemini_promoted = 0
+    close_price_cache = {}
     buffered_by_date_key = {}  # dk -> index in new_calls
 
     for source_name, tier, url in FEEDS:
@@ -1182,13 +1971,27 @@ def main():
                             stock_guess = extract_stock_from_headline(title, by_name, by_sym)
                             sentiment = infer_sentiment(title)
                             new_noise.append([date_str, stock_guess, channel_name, sentiment, title, link])
-                    else:
+                        continue
+
+                    gemini_reason = ""
+                    if gemini_api_key and gemini_calls_used < gemini_max_calls:
+                        gemini_calls_used += 1
+                        gem_parsed, gemini_reason = extract_call_with_gemini(
+                            title, tier, by_name, by_sym, api_key=gemini_api_key
+                        )
+                        if gem_parsed:
+                            parsed_list = [gem_parsed]
+                            gemini_promoted += 1
+
+                    if not parsed_list:
                         hk = title.lower().strip()
                         if hk not in review_headlines:
                             review_headlines.add(hk)
                             reason = diagnose_unmatched_headline(title, by_name, by_sym)
+                            if gemini_reason and gemini_reason != "gemini_skipped_no_key":
+                                reason = f"{reason} | {gemini_reason}"
                             new_reviews.append([date_str, title, link, reason, "Pending"])
-                    continue
+                        continue
 
                 link_key = link.lower().strip()
                 for parsed in parsed_list:
@@ -1199,23 +2002,7 @@ def main():
                     dk = f"{date_str}|{id_key}|{bk}"
                     ck = f"{id_key}|{bk}|{rk}|{tk}"
 
-                    row = [
-                        date_str,
-                        parsed["stock"],
-                        parsed["symbol"],
-                        parsed["brokerage"],
-                        parsed["bucket"],
-                        parsed["raw_rating"],
-                        parsed["call_type"],
-                        parsed["target"],
-                        "",  # CMP_At_Call (formula added after sort)
-                        "",  # Implied_Upside_% (formula added after sort)
-                        parsed["tier"],
-                        parsed["horizon"],
-                        parsed["catalyst"],
-                        parsed["note"],
-                        link,
-                    ]
+                    row = build_calls_log_row(date_str, parsed, link)
 
                     if dk in buffered_by_date_key:
                         buf_idx = buffered_by_date_key[dk]
@@ -1269,7 +2056,8 @@ def main():
 
     print(
         f"Feed summary: {feeds_succeeded}/{len(FEEDS)} succeeded, {feeds_failed} failed, "
-        f"{items_seen} items seen, {date_parse_failures} date fallbacks."
+        f"{items_seen} items seen, {date_parse_failures} date fallbacks, "
+        f"{gemini_calls_used} Gemini calls ({gemini_promoted} promoted)."
     )
 
     if feeds_succeeded == 0:
@@ -1277,25 +2065,21 @@ def main():
         sys.exit(1)
 
     if new_calls:
-        def _apply_calls_formulas(body: list):
-            for idx, r in enumerate(body, start=2):
-                # Preserve manually entered / frozen numeric CMP_At_Call values.
-                cmp_val = r[8]
-                if cmp_val == "" or (isinstance(cmp_val, str) and cmp_val.startswith("=")):
-                    r[8] = f'=IF(C{idx}="", "", IFERROR(GOOGLEFINANCE("NSE:"&C{idx}, "price"), ""))'
-                upside_val = r[9]
-                if upside_val == "" or (isinstance(upside_val, str) and upside_val.startswith("=")):
-                    r[9] = f'=IF(AND(ISNUMBER(H{idx}), ISNUMBER(I{idx}), I{idx}>0), (H{idx}-I{idx})/I{idx}, "")'
-
+        for row in new_calls:
+            if row[15] == "":
+                row[15] = fetch_nse_close_price(str(row[2]), str(row[0]), cache=close_price_cache)
+        apply_revision_tracking(new_calls, target_history, by_name, by_sym)
+        ensure_calls_log_extra_headers(ws_calls, existing_calls_all[0] if existing_calls_all else [])
         safe_merge_sort_write(
             sh,
             ws_calls,
             expected_existing_count=len(existing_calls),
             new_rows=new_calls,
-            min_cols=15,
+            min_cols=CALLS_LOG_COLS,
             label="Calls_Log",
             value_render_option="FORMULA",
             post_process=_apply_calls_formulas,
+            format_cols=CALLS_LOG_BASE_COLS,
         )
 
     if new_noise:
@@ -1328,6 +2112,8 @@ def main():
                 "feed_errors": feed_errors,
                 "items_seen": items_seen,
                 "date_parse_failures": date_parse_failures,
+                "gemini_calls_used": gemini_calls_used,
+                "gemini_promoted": gemini_promoted,
                 "new_calls": snapshot,
             },
             f,
