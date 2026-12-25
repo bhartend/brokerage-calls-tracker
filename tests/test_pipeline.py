@@ -559,7 +559,7 @@ class TestHeadersAndGeminiPrefilter(unittest.TestCase):
         def _fake_get(url, *a, **kw):
             if "nseindia" in url:
                 raise RuntimeError("skip nse")
-            body = rss_xml if "economictimes" in url else "<rss><channel></channel></rss>"
+            body = rss_xml if "3053611.cms" in url else "<rss><channel></channel></rss>"
             return types.SimpleNamespace(content=body.encode("utf-8"), raise_for_status=lambda: None)
 
         with tempfile.TemporaryDirectory() as td:
@@ -596,10 +596,14 @@ class TestHeadersAndGeminiPrefilter(unittest.TestCase):
         self.assertEqual(gem_mock.call_args[0][0][0]["title"], "Street desk sees upside on Indian midcap")
         self.assertEqual(snap["gemini_calls_used"], 1)
         self.assertEqual(snap["gemini_promoted"], 0)
-        self.assertEqual(snap["gemini_skipped_stale"], 1)
+        self.assertEqual(snap["rss_skipped_stale"], 1)
+        self.assertEqual(snap["gemini_skipped_stale"], 0)
         self.assertEqual(snap["gemini_skipped_non_nse"], 2)
+        review_titles = [r[1] for r in ws_r.rows[1:]]
+        self.assertNotIn("Ancient note on Infosys", review_titles)
         self.assertIn(
-            "1 Gemini calls (0 promoted, 1 skipped stale, 2 skipped non-NSE/non-call, 0 skipped circuit-open).",
+            "1 Gemini calls (0 promoted, 0 skipped stale, 2 skipped non-NSE/non-call, 0 skipped circuit-open), "
+            "1 RSS stale skipped, 0 RSS dup URLs skipped.",
             buf.getvalue(),
         )
 
@@ -825,7 +829,7 @@ class TestGeminiCircuitBreakerAndPacing(unittest.TestCase):
         def _fake_get(url, *a, **kw):
             if "nseindia" in url:
                 raise RuntimeError("skip nse")
-            body = rss_xml if "economictimes" in url else "<rss><channel></channel></rss>"
+            body = rss_xml if "3053611.cms" in url else "<rss><channel></channel></rss>"
             return types.SimpleNamespace(content=body.encode("utf-8"), raise_for_status=lambda: None)
 
         resp_429 = self._make_err_resp(
@@ -1162,7 +1166,7 @@ class TestGeminiBatchExtraction(unittest.TestCase):
         def _fake_get(url, *a, **kw):
             if "nseindia" in url or "yahoo" in url:
                 raise RuntimeError("skip external")
-            body = rss_xml if "economictimes" in url else "<rss><channel></channel></rss>"
+            body = rss_xml if "3053611.cms" in url else "<rss><channel></channel></rss>"
             return types.SimpleNamespace(content=body.encode("utf-8"), raise_for_status=lambda: None)
 
         batch1_resp = self._make_ok_resp([
@@ -1254,6 +1258,161 @@ class TestGeminiBatchExtraction(unittest.TestCase):
         self.assertEqual(results[0][0]["symbol"], "HDFCBANK")
         self.assertEqual(post_mock.call_count, 2)
         self.assertEqual(sleeps, [5.0])
+
+
+class TestExpandedRSSFeedsHeadersAndDedup(unittest.TestCase):
+    def setUp(self):
+        self.universe_rows = make_universe_rows()
+        self.by_name, self.by_sym = mod.load_universe(FakeWS(self.universe_rows))
+        self.now_ist = datetime(2026, 12, 25, 10, 0, tzinfo=mod.IST)
+
+    def test_feeds_list_sanity_and_blocked_feeds_excluded(self):
+        names = [name for name, _, _ in mod.FEEDS]
+        tiers = [tier for _, tier, _ in mod.FEEDS]
+        urls = [url for _, _, url in mod.FEEDS]
+
+        self.assertEqual(len(mod.FEEDS), 11)
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(len(urls), len(set(urls)))
+        self.assertTrue(all(t == "T2" for t in tiers))
+        self.assertTrue(all(u.startswith("https://") for u in urls))
+
+        expected_urls = {
+            "ET Markets Recos": "https://economictimes.indiatimes.com/markets/stocks/recos/rssfeeds/3053611.cms",
+            "ET Results": "https://economictimes.indiatimes.com/markets/stocks/earnings/rssfeeds/2146843.cms",
+            "Business Standard Markets": "https://www.business-standard.com/rss/markets-106.rss",
+            "Business Standard Companies": "https://www.business-standard.com/rss/companies-101.rss",
+            "CNBC-TV18 Market": "https://www.cnbctv18.com/commonfeeds/v1/cne/rss/market.xml",
+            "CNBC-TV18 Business": "https://www.cnbctv18.com/commonfeeds/v1/cne/rss/business.xml",
+            "Hindu BusinessLine Markets": "https://www.thehindubusinessline.com/markets/feeder/default.rss",
+            "Hindu BusinessLine Companies": "https://www.thehindubusinessline.com/companies/feeder/default.rss",
+        }
+        feed_map = {name: url for name, _, url in mod.FEEDS}
+        for name, expected_url in expected_urls.items():
+            with self.subTest(feed=name):
+                self.assertEqual(feed_map.get(name), expected_url)
+
+        blocked_tokens = (
+            "moneycontrol",
+            "financialexpress",
+            "ndtvprofit",
+            "bloombergquint",
+            "zeebiz",
+            "quarterly-results",
+        )
+        for name, _, url in mod.FEEDS:
+            low = f"{name} {url}".lower()
+            for tok in blocked_tokens:
+                self.assertNotIn(tok, low)
+
+    def test_rss_request_headers_use_browser_user_agent_and_accept(self):
+        ua = mod.RSS_REQUEST_HEADERS["User-Agent"]
+        accept = mod.RSS_REQUEST_HEADERS["Accept"]
+        self.assertIn("Mozilla/5.0", ua)
+        self.assertIn("Chrome/", ua)
+        self.assertNotIn("EquityTrackerBot", ua)
+        self.assertIn("application/rss+xml", accept)
+        self.assertIn("application/xml", accept)
+
+    def test_normalize_url_and_existing_links_dedup(self):
+        u1 = "HTTPS://www.Business-Standard.com/article/tcs-123/?utm_source=rss&utm_medium=feed&id=42#top"
+        u2 = "https://www.business-standard.com/article/tcs-123?id=42&fbclid=abc&gclid=xyz"
+        self.assertEqual(mod.normalize_url(u1), mod.normalize_url(u2))
+        self.assertEqual(
+            mod.normalize_url(u1),
+            "https://www.business-standard.com/article/tcs-123?id=42",
+        )
+        self.assertEqual(mod.normalize_url(""), "")
+        self.assertEqual(
+            mod.normalize_url("https://example.com/path/"),
+            "https://example.com/path",
+        )
+
+        existing_calls = [
+            ["2026-12-20", "TCS", "TCS", "Citi", "Buy/Bullish", "Buy", "Note", 4500.0, "", "", "T2", "Both", "Rating", "old", u1]
+        ]
+        _, _, _, existing_links, _, _ = mod._build_dedup_state(existing_calls, self.by_name, self.by_sym)
+        self.assertIn(mod.normalize_url(u2), existing_links)
+
+    def test_is_rss_item_fresh_strict_ist_filtering(self):
+        self.assertTrue(mod.is_rss_item_fresh("2026-12-25", date_ok=True, now_ist=self.now_ist))
+        self.assertTrue(mod.is_rss_item_fresh("2026-12-18", date_ok=True, now_ist=self.now_ist))  # exactly 7 days old
+        self.assertTrue(mod.is_rss_item_fresh("2026-12-26", date_ok=True, now_ist=self.now_ist))  # +1 day tolerance
+        self.assertFalse(mod.is_rss_item_fresh("2026-12-17", date_ok=True, now_ist=self.now_ist))  # 8 days old
+        self.assertFalse(mod.is_rss_item_fresh("2026-12-27", date_ok=True, now_ist=self.now_ist))  # 2 days future
+        self.assertFalse(mod.is_rss_item_fresh("2026-12-25", date_ok=False, now_ist=self.now_ist))  # missing/unparseable
+
+        # Late UTC timestamp (2026-12-24 20:00 UTC = 2026-12-25 01:30 IST) parses to today IST
+        d_ist, ok = mod.parse_pub_date("Thu, 24 Dec 2026 20:00:00 +0000", now_ist=self.now_ist)
+        self.assertTrue(ok)
+        self.assertEqual(d_ist, "2026-12-25")
+        self.assertTrue(mod.is_rss_item_fresh(d_ist, date_ok=ok, now_ist=self.now_ist))
+
+    def test_main_sends_browser_headers_filters_stale_ist_and_dedups_urls_across_feeds(self):
+        now_ist = datetime.now(mod.IST)
+        today_rfc = now_ist.strftime("%a, %d %b %Y 04:00:00 +0530")
+        old_rfc = (now_ist - timedelta(days=10)).strftime("%a, %d %b %Y 04:00:00 +0530")
+        shared_url_a = "https://www.business-standard.com/markets/tcs-call-101/?utm_source=rss&id=7"
+        shared_url_b = "https://www.business-standard.com/markets/tcs-call-101?id=7&utm_campaign=daily&fbclid=123#frag"
+
+        bs_xml = f"""<?xml version="1.0"?><rss><channel>
+          <item><title>Goldman Sachs maintains Buy on TCS, target Rs 4,500</title><link>{shared_url_a.replace('&', '&amp;')}</link><pubDate>{today_rfc}</pubDate></item>
+          <item><title>Goldman Sachs maintains Buy on Infosys, target Rs 1,900</title><link>https://www.business-standard.com/markets/old-infy</link><pubDate>{old_rfc}</pubDate></item>
+          <item><title>Desk note missing pubdate</title><link>https://www.business-standard.com/markets/nodate</link></item>
+          <item><title>Desk note bad pubdate</title><link>https://www.business-standard.com/markets/baddate</link><pubDate>not-a-date</pubDate></item>
+        </channel></rss>"""
+        cnbc_xml = f"""<?xml version="1.0"?><rss><channel>
+          <item><title>Goldman Sachs maintains Buy on TCS, target Rs 4,500</title><link>{shared_url_b.replace('&', '&amp;')}</link><pubDate>{today_rfc}</pubDate></item>
+        </channel></rss>"""
+
+        ws_u = FakeWS(self.universe_rows)
+        ws_c = FakeWS([list(BASE_CALLS_HEADER)])
+        ws_r = FakeWS([["Date", "Headline", "Link", "Reason", "Status"]])
+        ws_n = FakeWS([["Date", "Stock", "Channel", "Sentiment", "Headline", "Link"]])
+        fake_sh = FakeSH({"Calls_Log": ws_c, "Review_Queue": ws_r, "Noise_Meter": ws_n, "Universe_Map": ws_u})
+
+        seen_headers = []
+
+        def _fake_get(url, *a, **kw):
+            if "nseindia" in url or "yahoo" in url:
+                raise RuntimeError("skip external")
+            seen_headers.append((url, kw.get("headers")))
+            if "business-standard.com/rss/markets-106.rss" in url:
+                body = bs_xml
+            elif "cnbctv18.com/commonfeeds/v1/cne/rss/market.xml" in url:
+                body = cnbc_xml
+            else:
+                body = "<rss><channel></channel></rss>"
+            return types.SimpleNamespace(content=body.encode("utf-8"), raise_for_status=lambda: None)
+
+        with tempfile.TemporaryDirectory() as td:
+            orig_cwd = os.getcwd()
+            os.chdir(td)
+            buf = io.StringIO()
+            try:
+                with (
+                    mock.patch.dict(os.environ, {"GEMINI_API_KEY": ""}, clear=False),
+                    mock.patch.object(mod, "_open_sheets", return_value=(fake_sh, ws_c, ws_r, ws_n, ws_u)),
+                    mock.patch.object(mod.requests, "get", side_effect=_fake_get),
+                    contextlib.redirect_stdout(buf),
+                ):
+                    mod.main([])
+                snap = json.loads(Path("data/latest_calls_snapshot.json").read_text(encoding="utf-8"))
+            finally:
+                os.chdir(orig_cwd)
+
+        self.assertEqual(snap["feeds_succeeded"], len(mod.FEEDS))
+        self.assertEqual(len(seen_headers), len(mod.FEEDS))
+        for url, hdrs in seen_headers:
+            with self.subTest(url=url):
+                self.assertEqual(hdrs, mod.RSS_REQUEST_HEADERS)
+
+        # Only the fresh TCS call kept; stale INFY, missing pubDate, bad pubDate dropped; dup URL across feeds skipped
+        self.assertEqual([r[2] for r in snap["new_calls"]], ["TCS"])
+        self.assertEqual(snap["rss_skipped_stale"], 3)
+        self.assertEqual(snap["rss_skipped_dup_url"], 1)
+        self.assertEqual(len(ws_r.rows), 1)  # no stale/bad-date items leaked into Review_Queue
+        self.assertIn("3 RSS stale skipped, 1 RSS dup URLs skipped.", buf.getvalue())
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
-from urllib.parse import quote_plus
+from urllib.parse import parse_qsl, quote_plus, urlencode, urlsplit, urlunsplit
 
 import gspread
 import requests
@@ -20,6 +20,16 @@ from google.oauth2.service_account import Credentials
 IST = timezone(timedelta(hours=5, minutes=30))
 NIFTY500_CSV_URL = "https://archives.nseindia.com/content/indices/ind_nifty500list.csv"
 YAHOO_CHART_URL_TEMPLATE = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}.NS?range=5d&interval=1d"
+RSS_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+RSS_REQUEST_HEADERS = {
+    "User-Agent": RSS_USER_AGENT,
+    "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+RSS_MAX_ITEM_AGE_DAYS = 7
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 FALLBACK_GEMINI_MODEL = "gemini-2.5-flash"
 GEMINI_API_URL_TEMPLATE = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -108,6 +118,12 @@ GEMINI_BATCH_RESPONSE_SCHEMA = {
     },
 }
 
+# Verified active public Indian market/company RSS feeds (Dec 2026) synced from business-news-agent.
+# Intentionally skipped dead/stale/403-blocked feeds:
+# - Moneycontrol XMLs (stale Apr 2024; brokeragerecommendations.xml returns HTTP 503)
+# - Financial Express / ZeeBiz (HTTP 403)
+# - NDTV Profit (HTTP 403 Akamai; legacy bloombergquint S3 feed stale Jan 2026)
+# - Business Standard Quarterly Results (stale Apr 2022)
 FEEDS = [
     ("ET Markets Recos", "T2", "https://economictimes.indiatimes.com/markets/stocks/recos/rssfeeds/3053611.cms"),
     (
@@ -131,6 +147,13 @@ FEEDS = [
         + quote_plus('("Motilal Oswal" OR "Nuvama" OR "ICICI Securities" OR "HDFC Securities" OR "Emkay" OR "Elara Capital" OR "Axis Direct" OR "Kotak Institutional" OR "Anand Rathi") ("buy" OR "sell" OR "target") when:7d')
         + "&hl=en-IN&gl=IN&ceid=IN:en",
     ),
+    ("ET Results", "T2", "https://economictimes.indiatimes.com/markets/stocks/earnings/rssfeeds/2146843.cms"),
+    ("Business Standard Markets", "T2", "https://www.business-standard.com/rss/markets-106.rss"),
+    ("Business Standard Companies", "T2", "https://www.business-standard.com/rss/companies-101.rss"),
+    ("CNBC-TV18 Market", "T2", "https://www.cnbctv18.com/commonfeeds/v1/cne/rss/market.xml"),
+    ("CNBC-TV18 Business", "T2", "https://www.cnbctv18.com/commonfeeds/v1/cne/rss/business.xml"),
+    ("Hindu BusinessLine Markets", "T2", "https://www.thehindubusinessline.com/markets/feeder/default.rss"),
+    ("Hindu BusinessLine Companies", "T2", "https://www.thehindubusinessline.com/companies/feeder/default.rss"),
 ]
 
 # Canonical brokerage name -> regex pattern to match in headline
@@ -636,6 +659,53 @@ def parse_pub_date(pub: str, now_ist: datetime = None):
         print(f"Date parse warning: out-of-range pubDate={raw!r} -> {dt_ist.strftime('%Y-%m-%d')}; falling back to {today_str}.")
         return today_str, False
     return dt_ist.strftime("%Y-%m-%d"), True
+
+
+def normalize_url(url: str) -> str:
+    """Normalize a URL for deduplication while preserving meaningful query params."""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return ""
+    parsed = urlsplit(cleaned)
+    if not parsed.scheme or not parsed.netloc:
+        return cleaned.lower()
+    filtered_query = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+        if not (k.lower().startswith("utm_") or k.lower() in {"fbclid", "gclid"})
+    ]
+    return urlunsplit((
+        parsed.scheme.lower(),
+        parsed.netloc.lower(),
+        parsed.path.rstrip("/") or "/",
+        urlencode(filtered_query),
+        "",
+    ))
+
+
+def is_rss_item_fresh(
+    date_str: str,
+    date_ok: bool,
+    now_ist: datetime = None,
+    max_age_days: int = RSS_MAX_ITEM_AGE_DAYS,
+) -> bool:
+    """
+    Strict IST date filter for RSS items. Returns True only when pubDate parsed
+    cleanly (date_ok=True) and its IST calendar date is within [-1, max_age_days] days.
+    """
+    if not date_ok:
+        return False
+    if now_ist is None:
+        now_ist = datetime.now(IST)
+    norm_d = normalize_sheet_date(date_str)
+    if not norm_d:
+        return False
+    try:
+        parsed_date = datetime.strptime(norm_d, "%Y-%m-%d").date()
+    except ValueError:
+        return False
+    age_days = (now_ist.date() - parsed_date).days
+    return -1 <= age_days <= max_age_days
 
 
 def is_stale_for_gemini(
@@ -2040,7 +2110,7 @@ def _build_dedup_state(existing_calls: list, by_name: dict, by_sym: dict):
             audit_bad_target += 1
 
         if link_raw:
-            existing_links.add(link_raw)
+            existing_links.add(normalize_url(link_raw))
         if not (stock_raw or sym_raw) or not brok_raw:
             continue
 
@@ -2101,7 +2171,7 @@ def reprocess_review_rows(
     effective_key = effective_key.strip()
 
     def _promote_parsed_list(idx: int, date_str: str, link: str, parsed_list: list):
-        link_key = link.lower().strip()
+        link_key = normalize_url(link)
         row_promoted = False
         for parsed in parsed_list:
             id_key = canonical_entity_key(parsed["symbol"], parsed["stock"], by_name, by_sym)
@@ -2420,12 +2490,16 @@ def main(argv=None):
     }
 
     now_ist = datetime.now(IST)
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; EquityTrackerBot/1.0)"}
+    headers = RSS_REQUEST_HEADERS
+    rss_max_age_days = _env_nonneg_int("RSS_MAX_ITEM_AGE_DAYS", RSS_MAX_ITEM_AGE_DAYS)
     feeds_succeeded = 0
     feeds_failed = 0
     feed_errors = []
     items_seen = 0
     date_parse_failures = 0
+    rss_skipped_stale = 0
+    rss_skipped_dup_url = 0
+    seen_rss_urls = set()
     gemini_api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
     raw_gemini_max = (os.environ.get("GEMINI_MAX_CALLS_PER_RUN") or "").strip()
     gemini_max_calls = int(raw_gemini_max) if raw_gemini_max.isdigit() else MAX_GEMINI_FALLBACK_PER_RUN
@@ -2453,7 +2527,7 @@ def main(argv=None):
         new_reviews.append([date_str, title, link, reason, "Pending"])
 
     def _buffer_parsed_calls(parsed_list: list, date_str: str, link: str) -> bool:
-        link_key = link.lower().strip()
+        link_key = normalize_url(link)
         added_or_updated = False
         for parsed in parsed_list:
             id_key = canonical_entity_key(parsed["symbol"], parsed["stock"], by_name, by_sym)
@@ -2533,6 +2607,15 @@ def main(argv=None):
                 date_str, date_ok = parse_pub_date(pub, now_ist)
                 if not date_ok:
                     date_parse_failures += 1
+                if not is_rss_item_fresh(date_str, date_ok=date_ok, now_ist=now_ist, max_age_days=rss_max_age_days):
+                    rss_skipped_stale += 1
+                    continue
+                norm_url = normalize_url(link)
+                if norm_url:
+                    if norm_url in seen_rss_urls:
+                        rss_skipped_dup_url += 1
+                        continue
+                    seen_rss_urls.add(norm_url)
 
                 parsed_list = parse_headline(title, tier, by_name, by_sym)
                 if not parsed_list:
@@ -2642,7 +2725,8 @@ def main(argv=None):
         f"{items_seen} items seen, {date_parse_failures} date fallbacks, "
         f"{gemini_calls_used} Gemini calls ({gemini_promoted} promoted, "
         f"{gemini_skipped_stale} skipped stale, {gemini_skipped_non_nse} skipped non-NSE/non-call, "
-        f"{gemini_skipped_circuit_open} skipped circuit-open)."
+        f"{gemini_skipped_circuit_open} skipped circuit-open), "
+        f"{rss_skipped_stale} RSS stale skipped, {rss_skipped_dup_url} RSS dup URLs skipped."
     )
 
     if feeds_succeeded == 0:
@@ -2698,6 +2782,8 @@ def main(argv=None):
                 "feed_errors": feed_errors,
                 "items_seen": items_seen,
                 "date_parse_failures": date_parse_failures,
+                "rss_skipped_stale": rss_skipped_stale,
+                "rss_skipped_dup_url": rss_skipped_dup_url,
                 "gemini_calls_used": gemini_calls_used,
                 "gemini_promoted": gemini_promoted,
                 "gemini_skipped_stale": gemini_skipped_stale,
