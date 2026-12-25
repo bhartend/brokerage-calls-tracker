@@ -19,6 +19,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 NIFTY500_CSV_URL = "https://archives.nseindia.com/content/indices/ind_nifty500list.csv"
 YAHOO_CHART_URL_TEMPLATE = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}.NS?range=5d&interval=1d"
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+FALLBACK_GEMINI_MODEL = "gemini-2.5-flash"
 GEMINI_API_URL_TEMPLATE = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 MAX_GEMINI_FALLBACK_PER_RUN = 25
 GEMINI_MAX_HEADLINE_AGE_DAYS = 45
@@ -27,7 +28,7 @@ NON_NSE_TICKER_RE = re.compile(
     re.I,
 )
 CORP_NON_CALL_RE = re.compile(
-    r"\b(?:related\s+party\s+transaction|rpt\b|agm\b|egm\b|annual\s+general\s+meeting|"
+    r"\b(?:related\s+party\s+transaction|rpts?\b|agm\b|egm\b|annual\s+general\s+meeting|"
     r"extraordinary\s+general\s+meeting|board\s+meeting\s+outcome|postal\s+ballot|"
     r"voting\s+results?|scrutinizer|book\s+closure|record\s+date|dividend\s+record|"
     r"trading\s+window|closure\s+of\s+trading\s+window|newspaper\s+publication|"
@@ -1269,6 +1270,51 @@ def validate_gemini_extraction(payload, title: str, tier: str, by_name: dict, by
     }, "ok"
 
 
+def _sanitize_gemini_error(resp, api_key: str = "", max_len: int = 240):
+    """Extract (status_code, sanitized_snippet) from a Gemini error response without leaking keys."""
+    status = getattr(resp, "status_code", None)
+    raw = ""
+    if resp is not None:
+        try:
+            err_json = resp.json()
+            if isinstance(err_json, dict) and isinstance(err_json.get("error"), dict):
+                err_obj = err_json["error"]
+                err_status = str(err_obj.get("status") or "").strip()
+                err_msg = str(err_obj.get("message") or "").strip()
+                raw = f"{err_status}: {err_msg}" if (err_status and err_msg) else (err_msg or err_status)
+        except Exception:
+            raw = ""
+        if not raw:
+            raw = str(getattr(resp, "text", "") or "")
+    snippet = re.sub(r"\s+", " ", raw).strip()
+    if api_key:
+        snippet = snippet.replace(api_key, "***")
+    snippet = re.sub(r"(key=)[^&\s\"']+", r"\1***", snippet, flags=re.I)
+    snippet = re.sub(r"AIza[A-Za-z0-9_-]{16,}", "***", snippet)
+    if len(snippet) > max_len:
+        snippet = snippet[: max_len - 3].rstrip() + "..."
+    return status, snippet
+
+
+def _should_retry_with_fallback_model(status, snippet: str) -> bool:
+    if status == 404:
+        return True
+    if status == 400:
+        low = (snippet or "").lower()
+        return any(tok in low for tok in ("model", "not found", "not supported", "is deprecated"))
+    return False
+
+
+def _post_gemini_request(model_name: str, api_key: str, body: dict, timeout: int):
+    url = GEMINI_API_URL_TEMPLATE.format(model=quote_plus(model_name))
+    return requests.post(
+        url,
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+        json=body,
+        timeout=timeout,
+    )
+
+
 def extract_call_with_gemini(
     title: str,
     tier: str,
@@ -1281,14 +1327,16 @@ def extract_call_with_gemini(
     """
     Optional Gemini REST API fallback for headlines that fail primary regex parsing.
     Silently skipped (no network call, no crash) when GEMINI_API_KEY is unset.
+    Falls back to FALLBACK_GEMINI_MODEL once if the primary model returns 404 or a
+    model-unavailable 400 error.
     """
     key = (os.environ.get("GEMINI_API_KEY") if api_key is None else api_key) or ""
     key = key.strip()
     if not key:
         return None, "gemini_skipped_no_key"
 
-    model_name = (model or os.environ.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL).strip()
-    url = GEMINI_API_URL_TEMPLATE.format(model=quote_plus(model_name))
+    primary_model = (model or os.environ.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL).strip()
+    fallback_model = (os.environ.get("GEMINI_FALLBACK_MODEL") or FALLBACK_GEMINI_MODEL).strip()
     prompt = (
         "Extract a single Indian equity brokerage research call from this headline as strict JSON. "
         "If the headline is not a single brokerage rating call, or any required fact is unclear/missing, "
@@ -1304,20 +1352,48 @@ def extract_call_with_gemini(
             "responseSchema": GEMINI_RESPONSE_SCHEMA,
         },
     }
+
+    models_to_try = [primary_model]
+    if fallback_model and fallback_model != primary_model:
+        models_to_try.append(fallback_model)
+
+    data = None
+    for attempt_idx, model_name in enumerate(models_to_try):
+        resp = None
+        try:
+            resp = _post_gemini_request(model_name, key, body, timeout)
+            resp.raise_for_status()
+            data = resp.json()
+            break
+        except Exception as exc:
+            err_resp = getattr(exc, "response", None) or resp
+            status, snippet = _sanitize_gemini_error(err_resp, api_key=key)
+            is_http_err = status is not None or type(exc).__name__ == "HTTPError"
+            if is_http_err:
+                can_retry = attempt_idx == 0 and len(models_to_try) > 1 and _should_retry_with_fallback_model(status, snippet)
+                if can_retry:
+                    print(
+                        f"Gemini fallback retry: model={model_name} HTTP {status or 'unknown'} "
+                        f"({snippet or 'no body'}); retrying with {models_to_try[1]}."
+                    )
+                    continue
+                status_label = f"HTTP {status}" if status is not None else "HTTPError"
+                detail = f": {snippet}" if snippet else ""
+                print(f"Gemini {status_label} (model={model_name}){detail}")
+                reason_status = f"HTTPError {status}" if status is not None else "HTTPError"
+                return None, f"Gemini error ({reason_status}{detail})"
+            msg = re.sub(r"\s+", " ", str(exc)).strip()
+            if key:
+                msg = msg.replace(key, "***")
+            print(f"Gemini request error (model={model_name}, {type(exc).__name__}): {msg[:200]}")
+            return None, f"Gemini error ({type(exc).__name__})"
+
+    candidates = (data or {}).get("candidates") or []
+    parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+    text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
+    if not text.strip():
+        return None, "Gemini: empty response"
     try:
-        resp = requests.post(
-            url,
-            headers={"Content-Type": "application/json", "x-goog-api-key": key},
-            json=body,
-            timeout=timeout,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        candidates = data.get("candidates") or []
-        parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
-        text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
-        if not text.strip():
-            return None, "Gemini: empty response"
         payload = _parse_gemini_json_text(text)
     except Exception as exc:
         return None, f"Gemini error ({type(exc).__name__})"
