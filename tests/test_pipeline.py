@@ -1,11 +1,13 @@
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import sys
 import tempfile
 import types
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -422,6 +424,173 @@ class TestColumnPreservationAndSafety(unittest.TestCase):
         mod.safe_merge_sort_write(sh, ws, expected_existing_count=1, new_rows=[["2026-12-24"] + [""] * 19], min_cols=20, label="Calls_Log")
         self.assertEqual(len(ws.update_calls), 0)
         self.assertEqual(len(ws.append_calls), 1)
+
+
+class TestHeadersAndGeminiPrefilter(unittest.TestCase):
+    def setUp(self):
+        self.universe_rows = make_universe_rows()
+        self.by_name, self.by_sym = mod.load_universe(FakeWS(self.universe_rows))
+        self.now_ist = datetime(2026, 12, 25, 10, 0, tzinfo=mod.IST)
+
+    def test_gemini_prefilter_reason_rules(self):
+        # Out-of-range fallback pubDate (date_ok=False with non-empty raw_pub)
+        self.assertEqual(
+            mod.gemini_prefilter_reason(
+                "Some brokerage backs TCS with target Rs 4500",
+                date_str="2026-12-25",
+                date_ok=False,
+                raw_pub="Mon, 01 Jan 2024 00:00:00 GMT",
+                now_ist=self.now_ist,
+            ),
+            "stale_or_bad_pubdate",
+        )
+        # Valid pubDate older than 45 days
+        old_date = (self.now_ist.date() - timedelta(days=46)).strftime("%Y-%m-%d")
+        self.assertEqual(
+            mod.gemini_prefilter_reason(
+                "Brokerage note on TCS target Rs 4500",
+                date_str=old_date,
+                date_ok=True,
+                raw_pub="old",
+                now_ist=self.now_ist,
+            ),
+            "stale_or_bad_pubdate",
+        )
+        # Recent date (10 days ago) is eligible
+        recent_date = (self.now_ist.date() - timedelta(days=10)).strftime("%Y-%m-%d")
+        self.assertEqual(
+            mod.gemini_prefilter_reason(
+                "Brokerage note on TCS target Rs 4500",
+                date_str=recent_date,
+                date_ok=True,
+                raw_pub="recent",
+                now_ist=self.now_ist,
+            ),
+            "",
+        )
+        # Missing pubDate (empty raw_pub) is not skipped as stale
+        self.assertEqual(
+            mod.gemini_prefilter_reason(
+                "Brokerage note on TCS target Rs 4500",
+                date_str="2026-12-25",
+                date_ok=False,
+                raw_pub="",
+                now_ist=self.now_ist,
+            ),
+            "",
+        )
+        # Foreign exchange ticker prefixes skipped even with Buy/target cues
+        for h in (
+            "Morgan Stanley upgrades Microsoft (NASDAQ: MSFT) to Buy, target $500",
+            "JPMorgan initiates NYSE: NVDA at Overweight",
+            "Barclays cuts target on LSE: SHEL",
+        ):
+            with self.subTest(headline=h):
+                self.assertEqual(
+                    mod.gemini_prefilter_reason(h, date_str="2026-12-25", now_ist=self.now_ist),
+                    "non_nse_ticker",
+                )
+        # Corporate filings/notices without call cues skipped
+        for h in (
+            "ABC Ltd - Disclosure under Regulation 30 - Related Party Transaction (RPT)",
+            "XYZ Industries: Outcome of 32nd AGM and Postal Ballot voting results",
+            "Notice of the Board Meeting outcome and closure of trading window",
+        ):
+            with self.subTest(headline=h):
+                self.assertEqual(
+                    mod.gemini_prefilter_reason(h, date_str="2026-12-25", now_ist=self.now_ist),
+                    "corp_non_call",
+                )
+        # Corporate word WITH recommendation/target cue stays eligible for Gemini
+        self.assertEqual(
+            mod.gemini_prefilter_reason(
+                "Street sees HDFC Bank Buy after AGM update, target Rs 2,100",
+                date_str="2026-12-25",
+                now_ist=self.now_ist,
+            ),
+            "",
+        )
+
+    def test_reprocess_review_prefilters_before_gemini(self):
+        old_date = (datetime.now(mod.IST).date() - timedelta(days=60)).strftime("%Y-%m-%d")
+        today_str = datetime.now(mod.IST).strftime("%Y-%m-%d")
+        review_rows = [
+            [old_date, "Stale brokerage note on TCS", "https://ex/stale", "Unmatched", "Pending"],
+            [today_str, "Goldman initiates NASDAQ: AAPL with Buy", "https://ex/us", "Unmatched", "Pending"],
+            [today_str, "XYZ Ltd - Notice of the AGM and RPT filing", "https://ex/rpt", "Missing brokerage", "Pending"],
+            [today_str, "Domestic desk bullish on mysterious Indian stock", "https://ex/ok", "Missing brokerage", "Pending"],
+        ]
+        with mock.patch.object(mod, "extract_call_with_gemini", return_value=(None, "Gemini: confidence=low")) as gem_mock:
+            result = mod.reprocess_review_rows(
+                review_rows, self.by_name, self.by_sym, existing_calls=[], api_key="fake-key"
+            )
+        self.assertEqual(gem_mock.call_count, 1)
+        self.assertEqual(gem_mock.call_args[0][0], "Domestic desk bullish on mysterious Indian stock")
+        self.assertEqual(result["gemini_used"], 1)
+        self.assertEqual(result["skipped_stale"], 1)
+        self.assertEqual(result["skipped_non_nse"], 2)
+
+    def test_main_writes_extra_headers_with_zero_new_calls_and_prefilters_gemini(self):
+        today_rfc = datetime.now(mod.IST).strftime("%a, %d %b %Y 04:00:00 +0530")
+        rss_xml = f"""<?xml version="1.0"?><rss><channel>
+          <item><title>Ancient note on Infosys</title><link>https://ex/stale</link><pubDate>Mon, 01 Jan 2024 00:00:00 GMT</pubDate></item>
+          <item><title>Citi upgrades NASDAQ: AAPL to Buy, target $260</title><link>https://ex/us</link><pubDate>{today_rfc}</pubDate></item>
+          <item><title>ABC Ltd - Disclosure under Regulation 30 RPT and AGM notice</title><link>https://ex/rpt</link><pubDate>{today_rfc}</pubDate></item>
+          <item><title>Street desk sees upside on Indian midcap</title><link>https://ex/ok</link><pubDate>{today_rfc}</pubDate></item>
+        </channel></rss>"""
+
+        ws_u = FakeWS(self.universe_rows)
+        ws_c = FakeWS([list(BASE_CALLS_HEADER)])
+        ws_r = FakeWS([["Date", "Headline", "Link", "Reason", "Status"]])
+        ws_n = FakeWS([["Date", "Stock", "Channel", "Sentiment", "Headline", "Link"]])
+        fake_sh = FakeSH({
+            "Calls_Log": ws_c,
+            "Review_Queue": ws_r,
+            "Noise_Meter": ws_n,
+            "Universe_Map": ws_u,
+        })
+
+        def _fake_get(url, *a, **kw):
+            if "nseindia" in url:
+                raise RuntimeError("skip nse")
+            body = rss_xml if "economictimes" in url else "<rss><channel></channel></rss>"
+            return types.SimpleNamespace(content=body.encode("utf-8"), raise_for_status=lambda: None)
+
+        with tempfile.TemporaryDirectory() as td:
+            orig_cwd = os.getcwd()
+            os.chdir(td)
+            buf = io.StringIO()
+            try:
+                with (
+                    mock.patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}, clear=False),
+                    mock.patch.object(mod, "_open_sheets", return_value=(fake_sh, ws_c, ws_r, ws_n, ws_u)),
+                    mock.patch.object(mod.requests, "get", side_effect=_fake_get),
+                    mock.patch.object(mod, "extract_call_with_gemini", return_value=(None, "Gemini: confidence=low")) as gem_mock,
+                    contextlib.redirect_stdout(buf),
+                ):
+                    mod.main([])
+                snap = json.loads(Path("data/latest_calls_snapshot.json").read_text(encoding="utf-8"))
+            finally:
+                os.chdir(orig_cwd)
+
+        # 0 calls promoted, yet P1:T1 headers were still written cleanly without touching A1:O1
+        self.assertEqual(snap["new_calls"], [])
+        self.assertEqual(len(ws_c.update_calls), 1)
+        self.assertEqual(ws_c.update_calls[0][0], "P1:T1")
+        self.assertEqual(ws_c.rows[0][:15], BASE_CALLS_HEADER)
+        self.assertEqual(ws_c.rows[0][15:20], mod.CALLS_LOG_EXTRA_HEADERS)
+
+        # Only the 1 eligible recent Indian headline hit Gemini
+        self.assertEqual(gem_mock.call_count, 1)
+        self.assertEqual(gem_mock.call_args[0][0], "Street desk sees upside on Indian midcap")
+        self.assertEqual(snap["gemini_calls_used"], 1)
+        self.assertEqual(snap["gemini_promoted"], 0)
+        self.assertEqual(snap["gemini_skipped_stale"], 1)
+        self.assertEqual(snap["gemini_skipped_non_nse"], 2)
+        self.assertIn(
+            "1 Gemini calls (0 promoted, 1 skipped stale, 2 skipped non-NSE/non-call).",
+            buf.getvalue(),
+        )
 
 
 if __name__ == "__main__":
