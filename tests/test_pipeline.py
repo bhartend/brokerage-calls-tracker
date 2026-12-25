@@ -493,6 +493,7 @@ class TestHeadersAndGeminiPrefilter(unittest.TestCase):
         # Corporate filings/notices without call cues skipped
         for h in (
             "ABC Ltd - Disclosure under Regulation 30 - Related Party Transaction (RPT)",
+            "Reliance Industries seeks nod for ₹1.45 lakh crore RPTs and new business - scanx.trade",
             "XYZ Industries: Outcome of 32nd AGM and Postal Ballot voting results",
             "Notice of the Board Meeting outcome and closure of trading window",
         ):
@@ -591,6 +592,105 @@ class TestHeadersAndGeminiPrefilter(unittest.TestCase):
             "1 Gemini calls (0 promoted, 1 skipped stale, 2 skipped non-NSE/non-call).",
             buf.getvalue(),
         )
+
+    def test_gemini_http_error_logs_sanitized_status_and_snippet_without_key(self):
+        secret_key = "AIzaSyFakeSecretKey1234567890abcdef"
+
+        class FakeHTTPError(Exception):
+            def __init__(self, response):
+                super().__init__("http error")
+                self.response = response
+
+        def _make_err_resp(status_code, payload):
+            def _raise():
+                raise FakeHTTPError(resp)
+
+            resp = types.SimpleNamespace(
+                status_code=status_code,
+                json=lambda: payload,
+                text=json.dumps(payload),
+                raise_for_status=_raise,
+            )
+            return resp
+
+        err_resp = _make_err_resp(
+            403,
+            {"error": {"status": "PERMISSION_DENIED", "message": f"Invalid key {secret_key} for key=othersecret"}},
+        )
+        buf = io.StringIO()
+        with (
+            mock.patch.object(mod.requests, "post", return_value=err_resp) as post_mock,
+            contextlib.redirect_stdout(buf),
+        ):
+            parsed, reason = mod.extract_call_with_gemini(
+                "Street desk sees upside on Indian midcap",
+                "T2",
+                self.by_name,
+                self.by_sym,
+                api_key=secret_key,
+            )
+        self.assertIsNone(parsed)
+        self.assertEqual(post_mock.call_count, 1)  # 403 must NOT retry fallback model
+        self.assertIn("HTTPError 403", reason)
+        self.assertIn("PERMISSION_DENIED", reason)
+        self.assertNotIn(secret_key, reason)
+        self.assertNotIn("othersecret", reason)
+        self.assertNotIn(secret_key, buf.getvalue())
+        self.assertIn("HTTP 403", buf.getvalue())
+
+    def test_gemini_404_retries_once_with_fallback_model(self):
+        secret_key = "test-secret-key-xyz"
+
+        class FakeHTTPError(Exception):
+            def __init__(self, response):
+                super().__init__("404 not found")
+                self.response = response
+
+        def _raise_404():
+            raise FakeHTTPError(resp_404)
+
+        resp_404 = types.SimpleNamespace(
+            status_code=404,
+            json=lambda: {"error": {"status": "NOT_FOUND", "message": "models/gemini-3.8-flash is not found"}},
+            text="not found",
+            raise_for_status=_raise_404,
+        )
+        good_payload = {
+            "stock": "HDFC Bank",
+            "nse_symbol": "HDFCBANK",
+            "brokerage": "MOFSL",
+            "raw_rating": "Buy",
+            "call_type": "Target Change",
+            "target_price_inr": 2150.0,
+            "catalyst_type": "Earnings",
+            "horizon_fit": "Invest",
+            "confidence": "high",
+        }
+        resp_ok = types.SimpleNamespace(
+            status_code=200,
+            raise_for_status=lambda: None,
+            json=lambda: {"candidates": [{"content": {"parts": [{"text": json.dumps(good_payload)}]}}]},
+        )
+        buf = io.StringIO()
+        with (
+            mock.patch.object(mod.requests, "post", side_effect=[resp_404, resp_ok]) as post_mock,
+            contextlib.redirect_stdout(buf),
+        ):
+            parsed, reason = mod.extract_call_with_gemini(
+                "MOFSL bullish on HDFC Bank; TP 2150",
+                "T2",
+                self.by_name,
+                self.by_sym,
+                api_key=secret_key,
+            )
+        self.assertEqual(reason, "ok")
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["symbol"], "HDFCBANK")
+        self.assertEqual(post_mock.call_count, 2)
+        self.assertIn(mod.DEFAULT_GEMINI_MODEL, post_mock.call_args_list[0][0][0])
+        self.assertIn(mod.FALLBACK_GEMINI_MODEL, post_mock.call_args_list[1][0][0])
+        self.assertNotIn(secret_key, buf.getvalue())
+        self.assertIn("retrying with gemini-2.5-flash", buf.getvalue())
 
 
 if __name__ == "__main__":
