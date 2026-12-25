@@ -4,8 +4,10 @@ import html
 import io
 import json
 import os
+import random
 import re
 import sys
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
@@ -23,6 +25,10 @@ FALLBACK_GEMINI_MODEL = "gemini-2.5-flash"
 GEMINI_API_URL_TEMPLATE = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 MAX_GEMINI_FALLBACK_PER_RUN = 25
 GEMINI_MAX_HEADLINE_AGE_DAYS = 45
+GEMINI_MIN_CALL_INTERVAL_SECONDS = 1.0
+GEMINI_MAX_TRANSIENT_RETRIES = 2
+GEMINI_BACKOFF_BASE_SECONDS = 1.5
+GEMINI_MAX_BACKOFF_SECONDS = 8.0
 NON_NSE_TICKER_RE = re.compile(
     r"\b(?:NASDAQ|NYSE|AMEX|LSE|TSX|ASX|HKEX|HKG|SSE|SZSE|SGX|OTCMKTS|OTCBB|CRYPTO|BINANCE)\s*:",
     re.I,
@@ -1315,6 +1321,74 @@ def _post_gemini_request(model_name: str, api_key: str, body: dict, timeout: int
     )
 
 
+def _env_nonneg_float(name: str, default: float) -> float:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return val if val >= 0 else default
+    except ValueError:
+        return default
+
+
+def _env_nonneg_int(name: str, default: int) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val >= 0 else default
+    except ValueError:
+        return default
+
+
+def _is_hard_quota_429(status, snippet: str) -> bool:
+    if status != 429:
+        return False
+    low = (snippet or "").lower()
+    return any(tok in low for tok in ("resource_exhausted", "quota", "billing", "limit: 0", "per day"))
+
+
+def _is_transient_gemini_error(status, snippet: str) -> bool:
+    if status == 503:
+        return True
+    if status == 429 and not _is_hard_quota_429(status, snippet):
+        return True
+    return False
+
+
+def _is_circuit_breaker_error(reason: str) -> bool:
+    return bool(re.search(r"\bHTTPError\s+429\b", reason or ""))
+
+
+def _compute_backoff_seconds(attempt: int, base: float, max_backoff: float, resp=None) -> float:
+    headers = getattr(resp, "headers", None) or {}
+    retry_after = None
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            if str(k).lower() == "retry-after":
+                try:
+                    retry_after = float(str(v).strip())
+                except ValueError:
+                    retry_after = None
+                break
+    if retry_after is not None and retry_after >= 0:
+        return min(max_backoff, retry_after)
+    return min(max_backoff, base * (2 ** attempt) + random.uniform(0.0, 0.5))
+
+
+def _sanitize_error_text(raw: str, api_key: str = "", max_len: int = 240) -> str:
+    snippet = re.sub(r"\s+", " ", str(raw or "")).strip()
+    if api_key:
+        snippet = snippet.replace(api_key, "***")
+    snippet = re.sub(r"(key=)[^&\s\"']+", r"\1***", snippet, flags=re.I)
+    snippet = re.sub(r"AIza[A-Za-z0-9_-]{16,}", "***", snippet)
+    if len(snippet) > max_len:
+        snippet = snippet[: max_len - 3].rstrip() + "..."
+    return snippet
+
+
 def extract_call_with_gemini(
     title: str,
     tier: str,
@@ -1323,12 +1397,18 @@ def extract_call_with_gemini(
     api_key: str = None,
     model: str = None,
     timeout: int = 20,
+    max_retries: int = None,
+    backoff_base: float = None,
+    max_backoff: float = None,
+    sleep_fn=time.sleep,
 ):
     """
     Optional Gemini REST API fallback for headlines that fail primary regex parsing.
     Silently skipped (no network call, no crash) when GEMINI_API_KEY is unset.
     Falls back to FALLBACK_GEMINI_MODEL once if the primary model returns 404 or a
-    model-unavailable 400 error.
+    model-unavailable 400 error. Fails fast on HTTP 429 RESOURCE_EXHAUSTED so the
+    caller's circuit-breaker can halt further Gemini calls for the run; retries
+    transient 503 / non-quota 429 errors with capped exponential backoff + jitter.
     """
     key = (os.environ.get("GEMINI_API_KEY") if api_key is None else api_key) or ""
     key = key.strip()
@@ -1337,6 +1417,10 @@ def extract_call_with_gemini(
 
     primary_model = (model or os.environ.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL).strip()
     fallback_model = (os.environ.get("GEMINI_FALLBACK_MODEL") or FALLBACK_GEMINI_MODEL).strip()
+    retries = _env_nonneg_int("GEMINI_MAX_TRANSIENT_RETRIES", GEMINI_MAX_TRANSIENT_RETRIES) if max_retries is None else max(0, int(max_retries))
+    base_delay = _env_nonneg_float("GEMINI_BACKOFF_BASE_SECONDS", GEMINI_BACKOFF_BASE_SECONDS) if backoff_base is None else max(0.0, float(backoff_base))
+    cap_delay = _env_nonneg_float("GEMINI_MAX_BACKOFF_SECONDS", GEMINI_MAX_BACKOFF_SECONDS) if max_backoff is None else max(0.0, float(max_backoff))
+
     prompt = (
         "Extract a single Indian equity brokerage research call from this headline as strict JSON. "
         "If the headline is not a single brokerage rating call, or any required fact is unclear/missing, "
@@ -1359,34 +1443,52 @@ def extract_call_with_gemini(
 
     data = None
     for attempt_idx, model_name in enumerate(models_to_try):
-        resp = None
-        try:
-            resp = _post_gemini_request(model_name, key, body, timeout)
-            resp.raise_for_status()
-            data = resp.json()
-            break
-        except Exception as exc:
-            err_resp = getattr(exc, "response", None) or resp
-            status, snippet = _sanitize_gemini_error(err_resp, api_key=key)
-            is_http_err = status is not None or type(exc).__name__ == "HTTPError"
-            if is_http_err:
-                can_retry = attempt_idx == 0 and len(models_to_try) > 1 and _should_retry_with_fallback_model(status, snippet)
-                if can_retry:
-                    print(
-                        f"Gemini fallback retry: model={model_name} HTTP {status or 'unknown'} "
-                        f"({snippet or 'no body'}); retrying with {models_to_try[1]}."
+        transient_attempt = 0
+        switch_to_fallback = False
+        while True:
+            resp = None
+            try:
+                resp = _post_gemini_request(model_name, key, body, timeout)
+                resp.raise_for_status()
+                data = resp.json()
+                break
+            except Exception as exc:
+                err_resp = getattr(exc, "response", None) or resp
+                status, snippet = _sanitize_gemini_error(err_resp, api_key=key)
+                is_http_err = status is not None or type(exc).__name__ == "HTTPError"
+                if is_http_err:
+                    can_fallback = (
+                        attempt_idx == 0
+                        and len(models_to_try) > 1
+                        and _should_retry_with_fallback_model(status, snippet)
                     )
-                    continue
-                status_label = f"HTTP {status}" if status is not None else "HTTPError"
-                detail = f": {snippet}" if snippet else ""
-                print(f"Gemini {status_label} (model={model_name}){detail}")
-                reason_status = f"HTTPError {status}" if status is not None else "HTTPError"
-                return None, f"Gemini error ({reason_status}{detail})"
-            msg = re.sub(r"\s+", " ", str(exc)).strip()
-            if key:
-                msg = msg.replace(key, "***")
-            print(f"Gemini request error (model={model_name}, {type(exc).__name__}): {msg[:200]}")
-            return None, f"Gemini error ({type(exc).__name__})"
+                    if can_fallback:
+                        print(
+                            f"Gemini fallback retry: model={model_name} HTTP {status or 'unknown'} "
+                            f"({snippet or 'no body'}); retrying with {models_to_try[1]}."
+                        )
+                        switch_to_fallback = True
+                        break
+                    if _is_transient_gemini_error(status, snippet) and transient_attempt < retries:
+                        delay = _compute_backoff_seconds(transient_attempt, base_delay, cap_delay, resp=err_resp)
+                        transient_attempt += 1
+                        print(
+                            f"Gemini transient HTTP {status} (model={model_name}); "
+                            f"backing off {delay:.2f}s (retry {transient_attempt}/{retries})."
+                        )
+                        if delay > 0:
+                            sleep_fn(delay)
+                        continue
+                    status_label = f"HTTP {status}" if status is not None else "HTTPError"
+                    detail = f": {snippet}" if snippet else ""
+                    print(f"Gemini {status_label} (model={model_name}){detail}")
+                    reason_status = f"HTTPError {status}" if status is not None else "HTTPError"
+                    return None, f"Gemini error ({reason_status}{detail})"
+                msg = _sanitize_error_text(str(exc), api_key=key, max_len=200)
+                print(f"Gemini request error (model={model_name}, {type(exc).__name__}): {msg}")
+                return None, f"Gemini error ({type(exc).__name__})"
+        if not switch_to_fallback:
+            break
 
     candidates = (data or {}).get("candidates") or []
     parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
@@ -1788,11 +1890,13 @@ def reprocess_review_rows(
     tier: str = "T2",
     max_gemini_calls: int = MAX_GEMINI_FALLBACK_PER_RUN,
     price_fetcher=None,
+    pacing_seconds: float = None,
+    sleep_fn=time.sleep,
 ) -> dict:
     """
     Pure helper to test/reprocess existing Pending Review_Queue rows with regex first,
     then optional Gemini fallback (skipped silently if api_key/GEMINI_API_KEY is unset).
-    Returns {"promoted": [...], "resolved_indices": [...], "remaining": [...], "gemini_used": int}.
+    Returns {"promoted": [...], "resolved_indices": [...], "remaining": [...], "gemini_used": int, ...}.
     Never mutates Google Sheets.
     """
     existing_calls = existing_calls or []
@@ -1803,6 +1907,9 @@ def reprocess_review_rows(
     gemini_used = 0
     skipped_stale = 0
     skipped_non_nse = 0
+    skipped_circuit_open = 0
+    circuit_open = False
+    pace = _env_nonneg_float("GEMINI_MIN_CALL_INTERVAL_SECONDS", GEMINI_MIN_CALL_INTERVAL_SECONDS) if pacing_seconds is None else max(0.0, float(pacing_seconds))
     now_ist = datetime.now(IST)
     promoted = []
     resolved_indices = []
@@ -1839,7 +1946,12 @@ def reprocess_review_rows(
                     else:
                         skipped_non_nse += 1
                     gemini_note = f"Gemini skipped ({prefilter})"
+                elif circuit_open:
+                    skipped_circuit_open += 1
+                    gemini_note = "Gemini skipped (circuit_breaker_open)"
                 elif gemini_used < max_gemini_calls:
+                    if gemini_used > 0 and pace > 0:
+                        sleep_fn(pace)
                     gemini_used += 1
                     gem_parsed, gem_reason = extract_call_with_gemini(
                         title, tier, by_name, by_sym, api_key=effective_key
@@ -1848,6 +1960,9 @@ def reprocess_review_rows(
                         parsed_list = [gem_parsed]
                     else:
                         gemini_note = gem_reason
+                        if _is_circuit_breaker_error(gem_reason):
+                            circuit_open = True
+                            print("Gemini circuit-breaker OPEN (HTTP 429): skipping remaining Gemini fallback calls for this run.")
                 else:
                     gemini_note = "gemini_budget_reached"
             else:
@@ -1926,6 +2041,8 @@ def reprocess_review_rows(
         "gemini_used": gemini_used,
         "skipped_stale": skipped_stale,
         "skipped_non_nse": skipped_non_nse,
+        "skipped_circuit_open": skipped_circuit_open,
+        "circuit_open": circuit_open,
     }
 
 
@@ -2099,6 +2216,9 @@ def main(argv=None):
     gemini_promoted = 0
     gemini_skipped_stale = 0
     gemini_skipped_non_nse = 0
+    gemini_skipped_circuit_open = 0
+    gemini_circuit_open = False
+    gemini_pace_seconds = _env_nonneg_float("GEMINI_MIN_CALL_INTERVAL_SECONDS", GEMINI_MIN_CALL_INTERVAL_SECONDS)
     close_price_cache = {}
     buffered_by_date_key = {}  # dk -> index in new_calls
 
@@ -2150,7 +2270,12 @@ def main(argv=None):
                             else:
                                 gemini_skipped_non_nse += 1
                             gemini_reason = f"Gemini skipped ({prefilter})"
+                        elif gemini_circuit_open:
+                            gemini_skipped_circuit_open += 1
+                            gemini_reason = "Gemini skipped (circuit_breaker_open)"
                         elif gemini_calls_used < gemini_max_calls:
+                            if gemini_calls_used > 0 and gemini_pace_seconds > 0:
+                                time.sleep(gemini_pace_seconds)
                             gemini_calls_used += 1
                             gem_parsed, gemini_reason = extract_call_with_gemini(
                                 title, tier, by_name, by_sym, api_key=gemini_api_key
@@ -2158,6 +2283,9 @@ def main(argv=None):
                             if gem_parsed:
                                 parsed_list = [gem_parsed]
                                 gemini_promoted += 1
+                            elif _is_circuit_breaker_error(gemini_reason):
+                                gemini_circuit_open = True
+                                print("Gemini circuit-breaker OPEN (HTTP 429): skipping remaining Gemini fallback calls for this run.")
 
                     if not parsed_list:
                         hk = title.lower().strip()
@@ -2234,7 +2362,8 @@ def main(argv=None):
         f"Feed summary: {feeds_succeeded}/{len(FEEDS)} succeeded, {feeds_failed} failed, "
         f"{items_seen} items seen, {date_parse_failures} date fallbacks, "
         f"{gemini_calls_used} Gemini calls ({gemini_promoted} promoted, "
-        f"{gemini_skipped_stale} skipped stale, {gemini_skipped_non_nse} skipped non-NSE/non-call)."
+        f"{gemini_skipped_stale} skipped stale, {gemini_skipped_non_nse} skipped non-NSE/non-call, "
+        f"{gemini_skipped_circuit_open} skipped circuit-open)."
     )
 
     if feeds_succeeded == 0:
@@ -2294,6 +2423,8 @@ def main(argv=None):
                 "gemini_promoted": gemini_promoted,
                 "gemini_skipped_stale": gemini_skipped_stale,
                 "gemini_skipped_non_nse": gemini_skipped_non_nse,
+                "gemini_skipped_circuit_open": gemini_skipped_circuit_open,
+                "gemini_circuit_open": gemini_circuit_open,
                 "new_calls": snapshot,
             },
             f,
