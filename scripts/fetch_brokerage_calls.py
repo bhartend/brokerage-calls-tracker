@@ -30,7 +30,7 @@ RSS_REQUEST_HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 RSS_MAX_ITEM_AGE_DAYS = 7
-DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 FALLBACK_GEMINI_MODEL = "gemini-2.5-flash"
 GEMINI_API_URL_TEMPLATE = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 MAX_GEMINI_FALLBACK_PER_RUN = 25
@@ -618,7 +618,12 @@ def parse_target(text: str):
 
 
 def parse_pub_date(pub: str, now_ist: datetime = None):
-    """Parse RSS/Atom pubDate into (YYYY-MM-DD in IST, ok_flag)."""
+    """
+    Parse RSS/Atom pubDate into (YYYY-MM-DD in IST, ok_flag).
+    Valid dates outside RSS_MAX_ITEM_AGE_DAYS (including >365d old or future dates)
+    return their actual IST date with ok_flag=True so callers can skip them as stale
+    under rss_skipped_stale instead of falling back to today's IST date.
+    """
     if now_ist is None:
         now_ist = datetime.now(IST)
     today_str = now_ist.strftime("%Y-%m-%d")
@@ -654,10 +659,6 @@ def parse_pub_date(pub: str, now_ist: datetime = None):
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     dt_ist = dt.astimezone(IST)
-    age_days = (now_ist.date() - dt_ist.date()).days
-    if age_days < -1 or age_days > 365:
-        print(f"Date parse warning: out-of-range pubDate={raw!r} -> {dt_ist.strftime('%Y-%m-%d')}; falling back to {today_str}.")
-        return today_str, False
     return dt_ist.strftime("%Y-%m-%d"), True
 
 

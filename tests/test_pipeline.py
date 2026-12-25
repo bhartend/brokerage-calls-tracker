@@ -596,6 +596,7 @@ class TestHeadersAndGeminiPrefilter(unittest.TestCase):
         self.assertEqual(gem_mock.call_args[0][0][0]["title"], "Street desk sees upside on Indian midcap")
         self.assertEqual(snap["gemini_calls_used"], 1)
         self.assertEqual(snap["gemini_promoted"], 0)
+        self.assertEqual(snap["date_parse_failures"], 0)
         self.assertEqual(snap["rss_skipped_stale"], 1)
         self.assertEqual(snap["gemini_skipped_stale"], 0)
         self.assertEqual(snap["gemini_skipped_non_nse"], 2)
@@ -665,7 +666,7 @@ class TestHeadersAndGeminiPrefilter(unittest.TestCase):
 
         resp_404 = types.SimpleNamespace(
             status_code=404,
-            json=lambda: {"error": {"status": "NOT_FOUND", "message": "models/gemini-3.8-flash is not found"}},
+            json=lambda: {"error": {"status": "NOT_FOUND", "message": "models/gemini-3.5-flash-lite is not found"}},
             text="not found",
             raise_for_status=_raise_404,
         )
@@ -1348,16 +1349,29 @@ class TestExpandedRSSFeedsHeadersAndDedup(unittest.TestCase):
         self.assertEqual(d_ist, "2026-12-25")
         self.assertTrue(mod.is_rss_item_fresh(d_ist, date_ok=ok, now_ist=self.now_ist))
 
+        # Out-of-range valid dates (>365d old and far future) keep actual IST date instead of falling back to today
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            d_old, ok_old = mod.parse_pub_date("Mon, 01 Jan 2024 00:00:00 GMT", now_ist=self.now_ist)
+            d_future, ok_future = mod.parse_pub_date("Thu, 01 Jan 2099 00:00:00 GMT", now_ist=self.now_ist)
+        self.assertEqual((d_old, ok_old), ("2024-01-01", True))
+        self.assertEqual((d_future, ok_future), ("2099-01-01", True))
+        self.assertFalse(mod.is_rss_item_fresh(d_old, date_ok=ok_old, now_ist=self.now_ist))
+        self.assertFalse(mod.is_rss_item_fresh(d_future, date_ok=ok_future, now_ist=self.now_ist))
+        self.assertNotIn("falling back to", buf.getvalue())
+
     def test_main_sends_browser_headers_filters_stale_ist_and_dedups_urls_across_feeds(self):
         now_ist = datetime.now(mod.IST)
         today_rfc = now_ist.strftime("%a, %d %b %Y 04:00:00 +0530")
         old_rfc = (now_ist - timedelta(days=10)).strftime("%a, %d %b %Y 04:00:00 +0530")
+        ancient_rfc = "Mon, 01 Jan 2024 00:00:00 GMT"
         shared_url_a = "https://www.business-standard.com/markets/tcs-call-101/?utm_source=rss&id=7"
         shared_url_b = "https://www.business-standard.com/markets/tcs-call-101?id=7&utm_campaign=daily&fbclid=123#frag"
 
         bs_xml = f"""<?xml version="1.0"?><rss><channel>
           <item><title>Goldman Sachs maintains Buy on TCS, target Rs 4,500</title><link>{shared_url_a.replace('&', '&amp;')}</link><pubDate>{today_rfc}</pubDate></item>
           <item><title>Goldman Sachs maintains Buy on Infosys, target Rs 1,900</title><link>https://www.business-standard.com/markets/old-infy</link><pubDate>{old_rfc}</pubDate></item>
+          <item><title>Goldman Sachs maintains Buy on HDFC Bank, target Rs 2,100</title><link>https://www.business-standard.com/markets/ancient-hdfc</link><pubDate>{ancient_rfc}</pubDate></item>
           <item><title>Desk note missing pubdate</title><link>https://www.business-standard.com/markets/nodate</link></item>
           <item><title>Desk note bad pubdate</title><link>https://www.business-standard.com/markets/baddate</link><pubDate>not-a-date</pubDate></item>
         </channel></rss>"""
@@ -1407,12 +1421,36 @@ class TestExpandedRSSFeedsHeadersAndDedup(unittest.TestCase):
             with self.subTest(url=url):
                 self.assertEqual(hdrs, mod.RSS_REQUEST_HEADERS)
 
-        # Only the fresh TCS call kept; stale INFY, missing pubDate, bad pubDate dropped; dup URL across feeds skipped
+        # Only the fresh TCS call kept; 10d old INFY, 2024 HDFC, missing pubDate, and bad pubDate all skipped as stale.
+        # Only missing + unparseable pubDate count as date_parse_failures (2, not 3).
         self.assertEqual([r[2] for r in snap["new_calls"]], ["TCS"])
-        self.assertEqual(snap["rss_skipped_stale"], 3)
+        self.assertEqual(snap["date_parse_failures"], 2)
+        self.assertEqual(snap["rss_skipped_stale"], 4)
         self.assertEqual(snap["rss_skipped_dup_url"], 1)
         self.assertEqual(len(ws_r.rows), 1)  # no stale/bad-date items leaked into Review_Queue
-        self.assertIn("3 RSS stale skipped, 1 RSS dup URLs skipped.", buf.getvalue())
+        self.assertIn("4 RSS stale skipped, 1 RSS dup URLs skipped.", buf.getvalue())
+
+    def test_default_gemini_model_selection_and_env_override(self):
+        self.assertEqual(mod.DEFAULT_GEMINI_MODEL, "gemini-3.5-flash-lite")
+        self.assertEqual(mod.FALLBACK_GEMINI_MODEL, "gemini-2.5-flash")
+
+        resp_ok = types.SimpleNamespace(
+            status_code=200,
+            raise_for_status=lambda: None,
+            json=lambda: {"candidates": [{"content": {"parts": [{"text": json.dumps([])}]}}]},
+        )
+        items = [{"id": 0, "title": "Desk note A", "tier": "T2"}]
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GEMINI_MODEL", None)
+            with mock.patch.object(mod.requests, "post", return_value=resp_ok) as post_mock:
+                mod.extract_calls_batch_with_gemini(items, self.by_name, self.by_sym, api_key="test-key")
+        self.assertIn("models/gemini-3.5-flash-lite:generateContent", post_mock.call_args[0][0])
+
+        with mock.patch.dict(os.environ, {"GEMINI_MODEL": "gemini-custom-override"}, clear=False):
+            with mock.patch.object(mod.requests, "post", return_value=resp_ok) as post_mock:
+                mod.extract_calls_batch_with_gemini(items, self.by_name, self.by_sym, api_key="test-key")
+        self.assertIn("models/gemini-custom-override:generateContent", post_mock.call_args[0][0])
 
 
 if __name__ == "__main__":
